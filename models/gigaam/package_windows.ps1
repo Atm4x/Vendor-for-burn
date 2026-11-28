@@ -4,6 +4,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path ((Resolve-Path (Join-Path $PSScriptRoot "../..")).Path + "/tools") "windows_worker_runtime.ps1")
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CUDARC_CUDA_VERSION = '12090'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
@@ -62,6 +63,7 @@ $models = foreach ($name in @('v3_ctc', 'v3_rnnt', 'v3_e2e_ctc', 'v3_e2e_rnnt', 
     worker_protocol = 1
     gigaam_contract_version = 1
     execution_variants = @('burn_flex_cpu_fp32', 'burn_cubecl_cuda_fp32', 'burn_cubecl_wgpu_fp32')
+    native_runtime = Get-NativeWorkerRuntimeArguments @('cuda', 'wgpu')
     executable = @{
         path = 'gigaam-rs.exe'
         size_bytes = (Get-Item -LiteralPath $exe).Length

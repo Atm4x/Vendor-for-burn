@@ -8,6 +8,7 @@ mod weights;
 use anyhow::{Context, Result, bail, ensure};
 use burn::tensor::Device;
 use native_worker_audio::decode_pcm;
+use native_worker_ipc::runtime::RuntimeOptions;
 use native_worker_ipc::{Snapshot, absolute_path, serve, validate_model_payload};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -119,12 +120,19 @@ fn main() -> Result<()> {
         args.next().as_deref() == Some("--ipc-stdio"),
         "expected --ipc-stdio"
     );
+    let mut runtime_options = RuntimeOptions::default();
     let mut options = BTreeMap::new();
     while let Some(flag) = args.next() {
         let value = args
             .next()
             .filter(|v| !v.starts_with("--"))
             .with_context(|| format!("missing value for {flag}"))?;
+        if runtime_options
+            .accept(&flag, &value)
+            .map_err(anyhow::Error::msg)?
+        {
+            continue;
+        }
         ensure!(
             options.insert(flag, value).is_none(),
             "duplicate launch option"
@@ -138,6 +146,9 @@ fn main() -> Result<()> {
     let model_id = take("--model-id")?;
     ensure!(!model_id.trim().is_empty(), "invalid --model-id");
     let backend = take("--backend")?;
+    runtime_options
+        .configure(&backend)
+        .map_err(anyhow::Error::msg)?;
     let device = match backend.as_str() {
         "cpu" => Device::flex(),
         "cuda" => Device::cuda(0),

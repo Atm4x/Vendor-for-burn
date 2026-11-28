@@ -2912,6 +2912,7 @@ dependencies = [
  "burn-store",
  "half",
  "hound",
+ "native-worker-ipc",
  "prost",
  "pytorch-reader",
  "rustfft",
@@ -3909,6 +3910,17 @@ dependencies = [
  "indexmap",
  "rustc-hash 1.1.0",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "native-worker-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

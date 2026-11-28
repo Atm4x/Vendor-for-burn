@@ -13,6 +13,7 @@ cuda = ["burn/cuda"]
 cpu = ["burn/cpu"]
 
 [dependencies]
+native-worker-ipc = { path = "../../crates/native-worker-ipc" }
 burn = { version = "=0.22.1", default-features = false, features = ["std", "cubecl"] }
 pytorch-reader = "=0.22.1"
 rustfft = "=6.4.1"

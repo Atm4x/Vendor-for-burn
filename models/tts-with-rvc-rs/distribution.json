@@ -11,7 +11,8 @@
   "gpu_selectors": ["pci", "windows_luid"],
   "startup_arguments": {
     "required": ["backend", "voice", "hubert", "rmvpe", "input-dir", "output-dir"],
-    "optional": ["name", "backend-path", "gpu-id", "index", "batch-size"]
+    "optional": ["name", "backend-path", "gpu-id", "index", "batch-size"],
+    "repeatable": ["runtime-dll"]
   },
   "input_formats": ["wav"],
   "output_formats": ["wav"],

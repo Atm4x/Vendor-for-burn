@@ -28,6 +28,12 @@ with tempfile.TemporaryDirectory(prefix="tts-worker-") as directory:
         ]
     else:
         raise ValueError(f"unsupported worker family: {family}")
+    if sys.argv[3:] == ["--trt"]:
+        trt_args = ["--trt-dll", str(placeholder), "--cuda-runtime-dll", str(placeholder)]
+        if family == "fish-speech-1.5":
+            trt_args.extend(("--trt-cache-dir", directory))
+        launches += [launch[:3] + ["trt"] + launch[4:] + trt_args for launch in launches]
+    launches += [launch[:3] + ["wgpu"] + launch[4:] for launch in launches if launch[3] == "cuda"]
     schedule = (("capabilities", True), ("infer", False), ("load", False),
                 ("status", True), ("warmup", False), ("shutdown", True))
     requests = [dict(version=1, id=str(uuid.uuid4()), command=command, payload={})
@@ -43,4 +49,5 @@ with tempfile.TemporaryDirectory(prefix="tts-worker-") as directory:
             assert reply["ok"] is success, reply
         assert replies[3]["result"]["phase"] == "started", replies[3]
         assert replies[0]["result"]["service"] == "tts", replies[0]
+        assert replies[0]["result"]["backend"] == launch[3], replies[0]
 print(f"{family} IPC smoke: PASS")

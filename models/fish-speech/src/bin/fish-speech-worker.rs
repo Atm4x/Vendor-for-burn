@@ -1,9 +1,13 @@
-use fish_speech_core::{cpu_weighted_ar::SelectionMode, synthesis::SynthesisRequest};
+use fish_speech_core::{
+    cpu_weighted_ar::SelectionMode,
+    synthesis::{AcousticDecoder, SemanticGenerator, SynthesisRequest, SynthesisSample},
+};
 use fish_speech_vendor::{
     cubecl_backend::CubeClRequestLimits,
-    model_runtime::{CubeClFishModel, LoadedFishArtifacts, ModelPaths},
+    model_runtime::{CubeClFishModel, FishModel, LoadedFishArtifacts, ModelPaths},
     reference_cache::{CachePolicy, ReferenceBytes},
 };
+use native_worker_ipc::runtime::RuntimeOptions;
 use native_worker_ipc::{Snapshot, absolute_path, serve};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,6 +18,49 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
+
+#[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
+#[path = "fish-speech-worker/trt.rs"]
+mod trt;
+
+enum Backend {
+    Cuda,
+    Wgpu,
+    #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
+    Trt(trt::TrtLaunch),
+}
+
+impl Backend {
+    fn name(&self) -> &str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::Wgpu => "wgpu",
+            #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
+            Self::Trt(_) => "trt",
+        }
+    }
+}
+
+enum Runtime {
+    CubeCl(Box<CubeClFishModel>),
+    #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
+    Trt(Box<fish_speech_vendor::cuda_model_runtime::CudaFishModel>),
+}
+
+impl Runtime {
+    fn synthesize(
+        &mut self,
+        text: &str,
+        references: &[ReferenceBytes<'_>],
+        tokens: usize,
+    ) -> Result<SynthesisSample, String> {
+        match self {
+            Self::CubeCl(model) => synthesize(model.as_mut(), text, references, tokens),
+            #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
+            Self::Trt(model) => synthesize(model.as_mut(), text, references, tokens),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,7 +73,7 @@ struct Infer {
 }
 
 struct Worker {
-    backend: String,
+    backend: Backend,
     gpu_index: usize,
     seed: u64,
     paths: ModelPaths,
@@ -34,18 +81,49 @@ struct Worker {
     firefly_weights: Option<PathBuf>,
     input_dir: PathBuf,
     output_dir: PathBuf,
-    model: Option<CubeClFishModel>,
+    model: Option<Runtime>,
     ready: bool,
 }
 
 impl Worker {
+    fn load_backend(&self, weights: LoadedFishArtifacts) -> Result<Runtime, String> {
+        let device = match &self.backend {
+            Backend::Cuda => {
+                cubecl::Device::cuda(self.gpu_index).map_err(|error| error.to_string())?
+            }
+            Backend::Wgpu => cubecl::Device::Wgpu(
+                cubecl::wgpu::WgpuDevice::new(cubecl::wgpu::WgpuDeviceKind::DiscreteGpu(
+                    self.gpu_index,
+                ))
+                .on(cubecl::wgpu::WgpuBackend::Vulkan),
+            ),
+            #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
+            Backend::Trt(config) => {
+                return Ok(Runtime::Trt(Box::new(config.load(
+                    weights,
+                    self.gpu_index,
+                    self.seed,
+                )?)));
+            }
+        };
+        let model = weights
+            .into_cubecl_model(
+                device.client(),
+                self.seed,
+                SelectionMode::Sample,
+                CubeClRequestLimits::default(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(Runtime::CubeCl(Box::new(model)))
+    }
+
     fn command(&mut self, name: &str, payload: Value) -> Result<Value, String> {
         if name != "infer" && payload != json!({}) {
             return Err("unexpected command payload".into());
         }
         match name {
             "capabilities" => Ok(
-                json!({"service":"tts","tts_contract_version":1,"backend":self.backend,
+                json!({"service":"tts","tts_contract_version":1,"backend":self.backend.name(),
                 "model_id":"fish_speech_1_5","reference_formats":["wav"],"requires_reference_text":true}),
             ),
             "load" => {
@@ -58,39 +136,18 @@ impl Worker {
                     self.firefly_weights.as_deref(),
                 )
                 .map_err(|error| error.to_string())?;
-                let device = match self.backend.as_str() {
-                    "cuda" => {
-                        cubecl::Device::cuda(self.gpu_index).map_err(|error| error.to_string())?
-                    }
-                    "wgpu" => cubecl::Device::Wgpu(
-                        cubecl::wgpu::WgpuDevice::new(cubecl::wgpu::WgpuDeviceKind::DiscreteGpu(
-                            self.gpu_index,
-                        ))
-                        .on(cubecl::wgpu::WgpuBackend::Vulkan),
-                    ),
-                    _ => return Err("invalid worker backend".into()),
-                };
-                self.model = Some(
-                    weights
-                        .into_cubecl_model(
-                            device.client(),
-                            self.seed,
-                            SelectionMode::Sample,
-                            CubeClRequestLimits::default(),
-                        )
-                        .map_err(|error| error.to_string())?,
-                );
+                self.model = Some(self.load_backend(weights)?);
                 Ok(json!({}))
             }
             "warmup" => {
                 let model = self.model.as_mut().ok_or("model is not loaded")?;
-                synthesize(model, "Hello.", &[], 8)?;
+                model.synthesize("Hello.", &[], 8)?;
                 self.ready = true;
                 Ok(json!({}))
             }
             "status" => Ok(
                 json!({"phase": if self.ready {"ready"} else if self.model.is_some() {"loaded"} else {"started"},
-                "backend":self.backend,"gpu_index":self.gpu_index,"seed":self.seed}),
+                "backend":self.backend.name(),"gpu_index":self.gpu_index,"seed":self.seed}),
             ),
             "infer" => {
                 let model = self
@@ -115,16 +172,11 @@ impl Worker {
                 if !wav.starts_with(b"RIFF") || wav.get(8..12) != Some(b"WAVE") {
                     return Err("reference is not a WAV file".into());
                 }
-                let references = model
-                    .prepare_references(
-                        &[ReferenceBytes {
-                            audio: &wav,
-                            text: &request.reference_text,
-                        }],
-                        CachePolicy::On,
-                    )
-                    .map_err(|error| error.to_string())?;
-                let audio = synthesize(model, &request.text, &references, request.max_new_tokens)?;
+                let references = [ReferenceBytes {
+                    audio: &wav,
+                    text: &request.reference_text,
+                }];
+                let audio = model.synthesize(&request.text, &references, request.max_new_tokens)?;
                 if audio.pcm.is_empty() || audio.pcm.iter().any(|sample| !sample.is_finite()) {
                     return Err("invalid generated audio".into());
                 }
@@ -144,16 +196,23 @@ impl Worker {
     }
 }
 
-fn synthesize(
-    model: &mut CubeClFishModel,
+fn synthesize<G: SemanticGenerator, D: AcousticDecoder>(
+    model: &mut FishModel<G, D>,
     text: &str,
-    references: &[fish_speech_core::prompt::ReferenceExample],
+    references: &[ReferenceBytes<'_>],
     max_new_tokens: usize,
-) -> Result<fish_speech_core::synthesis::SynthesisSample, String> {
+) -> Result<SynthesisSample, String> {
+    let references = if references.is_empty() {
+        Vec::new()
+    } else {
+        model
+            .prepare_references(references, CachePolicy::On)
+            .map_err(|error| error.to_string())?
+    };
     let config = model.config().map_err(|error| error.to_string())?;
     let request = SynthesisRequest {
         text,
-        references,
+        references: &references,
         num_samples: 1,
         num_codebooks: config.num_codebooks,
         iterative_prompt: false,
@@ -196,12 +255,16 @@ fn run() -> Result<(), String> {
     if args.next().as_deref() != Some("--ipc-stdio") {
         return Err("expected --ipc-stdio".into());
     }
+    let mut runtime_options = RuntimeOptions::default();
     let mut options = HashMap::new();
     while let Some(flag) = args.next() {
         let value = args
             .next()
             .filter(|value| !value.starts_with("--"))
             .ok_or_else(|| format!("missing value for {flag}"))?;
+        if runtime_options.accept(&flag, &value)? {
+            continue;
+        }
         if options.insert(flag.clone(), value).is_some() {
             return Err(format!("duplicate option {flag}"));
         }
@@ -213,10 +276,20 @@ fn run() -> Result<(), String> {
             .remove(name)
             .ok_or_else(|| format!("missing {name}"))
     };
-    let backend = take("--backend")?;
-    if !matches!(backend.as_str(), "cuda" | "wgpu") {
-        return Err(format!("unsupported backend: {backend}"));
-    }
+    let backend_arg = take("--backend")?;
+    let backend = match backend_arg.as_str() {
+        "cuda" => Backend::Cuda,
+        "wgpu" => Backend::Wgpu,
+        #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
+        "trt" => Backend::Trt(trt::TrtLaunch {
+            library: absolute_path(Path::new(&take("--trt-dll")?), false)?,
+            cache: absolute_path(Path::new(&take("--trt-cache-dir")?), true)?,
+            cuda_runtime: None,
+        }),
+        #[cfg(not(all(feature = "cuda-driver", feature = "tensorrt-api")))]
+        "trt" => return Err("this executable was built without worker-trt".into()),
+        _ => return Err(format!("unsupported backend: {backend_arg}")),
+    };
     let firefly_config = absolute_path(Path::new(&take("--firefly-config")?), false)?;
     let (paths, semantic_weights, firefly_weights) = if legacy_layout {
         (
@@ -274,9 +347,25 @@ fn run() -> Result<(), String> {
         .map(|value| value.parse::<u64>().map_err(|_| "invalid --seed"))
         .transpose()?
         .unwrap_or(42);
+    #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
+    let backend = match backend {
+        Backend::Trt(mut launch) => {
+            launch.cuda_runtime = options
+                .remove("--cuda-runtime-dll")
+                .map(|path| absolute_path(Path::new(&path), false))
+                .transpose()?;
+            Backend::Trt(launch)
+        }
+        backend => backend,
+    };
     if let Some(flag) = options.keys().next() {
         return Err(format!("unknown option {flag}"));
     }
+    runtime_options.configure(if backend_arg == "trt" {
+        "cuda"
+    } else {
+        &backend_arg
+    })?;
     let mut worker = Worker {
         backend,
         gpu_index,

@@ -7,6 +7,7 @@ use f5_tts_native::{
     vocos::VocosConfig,
     wav,
 };
+use native_worker_ipc::runtime::RuntimeOptions;
 use native_worker_ipc::{Snapshot, absolute_path, serve};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,11 +19,23 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(feature = "tensorrt-api")]
+#[path = "f5-tts-worker/trt.rs"]
+mod trt;
+
 const RATE: usize = 24_000;
+
+enum Backend {
+    CubeCl(Device),
+    #[cfg(feature = "tensorrt-api")]
+    Trt(trt::Libraries),
+}
 
 enum Runtime {
     Russian(Box<StandardF5Runtime>),
     CrossLingual(Box<CrossLingualF5Runtime>),
+    #[cfg(feature = "tensorrt-api")]
+    Trt(Box<trt::TrtRuntime>),
 }
 
 impl Runtime {
@@ -35,6 +48,10 @@ impl Runtime {
         sampling: SamplingConfig,
     ) -> Result<Vec<f32>, String> {
         match self {
+            #[cfg(feature = "tensorrt-api")]
+            Self::Trt(runtime) => {
+                runtime.synthesize(reference, reference_text, text, seed, sampling)
+            }
             Self::Russian(runtime) => {
                 runtime.synthesize_text(reference, reference_text, text, 1.0, None, seed, sampling)
             }
@@ -67,7 +84,7 @@ struct Infer {
 }
 
 struct Worker {
-    device: Device,
+    execution: Backend,
     backend: String,
     model_id: String,
     dit: PathBuf,
@@ -95,28 +112,41 @@ impl Worker {
                 if self.runtime.is_some() {
                     return Err("model is already loaded".into());
                 }
-                let runtime = if let Some(speed) = &self.speed {
-                    CrossLingualF5Runtime::load(
+                let runtime = match &self.execution {
+                    Backend::CubeCl(device) => {
+                        let runtime = if let Some(speed) = &self.speed {
+                            CrossLingualF5Runtime::load(
+                                &self.dit,
+                                &self.vocos,
+                                speed,
+                                &self.vocab,
+                                VocosConfig::MEL_24KHZ,
+                                device.clone(),
+                            )
+                            .map(|runtime| Runtime::CrossLingual(Box::new(runtime)))
+                        } else {
+                            StandardF5Runtime::load(
+                                &self.dit,
+                                &self.vocos,
+                                &self.vocab,
+                                VocosConfig::MEL_24KHZ,
+                                device.clone(),
+                            )
+                            .map(|runtime| Runtime::Russian(Box::new(runtime)))
+                        }
+                        .map_err(|error| error.to_string())?;
+                        device.sync().map_err(|error| error.to_string())?;
+                        runtime
+                    }
+                    #[cfg(feature = "tensorrt-api")]
+                    Backend::Trt(libs) => Runtime::Trt(Box::new(trt::TrtRuntime::load(
+                        libs,
                         &self.dit,
                         &self.vocos,
-                        speed,
                         &self.vocab,
-                        VocosConfig::MEL_24KHZ,
-                        self.device.clone(),
-                    )
-                    .map(|runtime| Runtime::CrossLingual(Box::new(runtime)))
-                } else {
-                    StandardF5Runtime::load(
-                        &self.dit,
-                        &self.vocos,
-                        &self.vocab,
-                        VocosConfig::MEL_24KHZ,
-                        self.device.clone(),
-                    )
-                    .map(|runtime| Runtime::Russian(Box::new(runtime)))
-                }
-                .map_err(|error| error.to_string())?;
-                self.device.sync().map_err(|error| error.to_string())?;
+                        self.speed.as_deref(),
+                    )?)),
+                };
                 self.runtime = Some(runtime);
                 Ok(json!({}))
             }
@@ -142,7 +172,11 @@ impl Worker {
                         ..Default::default()
                     },
                 )?;
-                self.device.sync().map_err(|error| error.to_string())?;
+                match &self.execution {
+                    Backend::CubeCl(device) => device.sync().map_err(|error| error.to_string())?,
+                    #[cfg(feature = "tensorrt-api")]
+                    Backend::Trt(_) => {}
+                }
                 self.ready = true;
                 Ok(json!({}))
             }
@@ -239,12 +273,16 @@ fn run() -> Result<(), String> {
     if args.next().as_deref() != Some("--ipc-stdio") {
         return Err("expected --ipc-stdio".into());
     }
+    let mut runtime_options = RuntimeOptions::default();
     let mut options = HashMap::new();
     while let Some(flag) = args.next() {
         let value = args
             .next()
             .filter(|value| !value.starts_with("--"))
             .ok_or_else(|| format!("missing value for {flag}"))?;
+        if runtime_options.accept(&flag, &value)? {
+            continue;
+        }
         if options.insert(flag.clone(), value).is_some() {
             return Err(format!("duplicate option {flag}"));
         }
@@ -261,12 +299,21 @@ fn run() -> Result<(), String> {
         "f5_tts_cross_lingual" => Some(absolute_path(Path::new(&take("--speed-weights")?), false)?),
         _ => return Err(format!("unsupported F5-TTS model: {model_id}")),
     };
+    runtime_options.configure(if backend == "trt" { "cuda" } else { &backend })?;
+    let execution = match backend.as_str() {
+        "cuda" => Backend::CubeCl(Device::cuda(0)),
+        "wgpu" => Backend::CubeCl(Device::wgpu(Default::default())),
+        #[cfg(feature = "tensorrt-api")]
+        "trt" => Backend::Trt(trt::Libraries {
+            tensorrt: absolute_path(Path::new(&take("--trt-dll")?), false)?,
+            cuda: absolute_path(Path::new(&take("--cuda-runtime-dll")?), false)?,
+        }),
+        #[cfg(not(feature = "tensorrt-api"))]
+        "trt" => return Err("this executable was built without worker-trt".into()),
+        _ => return Err(format!("unsupported backend: {backend}")),
+    };
     let mut worker = Worker {
-        device: match backend.as_str() {
-            "cuda" => Device::cuda(0),
-            "wgpu" => Device::wgpu(Default::default()),
-            _ => return Err(format!("unsupported backend: {backend}")),
-        },
+        execution,
         backend,
         model_id,
         speed,
@@ -280,7 +327,16 @@ fn run() -> Result<(), String> {
     };
     if let Some(id) = options.remove("--gpu-id") {
         let error = |error: gpu_device_resolver::ResolveError| error.to_string();
-        worker.device = gpu_device_resolver::resolve(
+        let device =
+            match &mut worker.execution {
+                Backend::CubeCl(device) => device,
+                #[cfg(feature = "tensorrt-api")]
+                Backend::Trt(_) => return Err(
+                    "F5 TensorRT uses the default CUDA device; --gpu-id applies to CUDA and WGPU"
+                        .into(),
+                ),
+            };
+        *device = gpu_device_resolver::resolve(
             worker.backend.parse().map_err(error)?,
             id.parse().map_err(error)?,
         )

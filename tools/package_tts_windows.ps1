@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot "windows_worker_runtime.ps1")
 $PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path $PSScriptRoot -Parent
 $definition = switch ($Family) {
@@ -12,6 +13,8 @@ $definition = switch ($Family) {
         @{
             project = 'models/fish-speech'
             binary = 'fish-speech-worker'
+            trt_required = @('--trt-dll', '--trt-cache-dir')
+            trt_optional = @('--cuda-runtime-dll')
             models = @(@{
                 model_id = 'fish_speech_1_5'
                 artifact_arguments = @('--semantic-config', '--semantic-tokenizer', '--semantic-manifest', '--semantic-weights', '--firefly-config', '--firefly-manifest', '--firefly-weights')
@@ -22,6 +25,8 @@ $definition = switch ($Family) {
         @{
             project = 'models/f5_tts'
             binary = 'f5-tts-worker'
+            trt_required = @('--trt-dll', '--cuda-runtime-dll')
+            trt_optional = @()
             models = @(
                 @{ model_id = 'f5_tts_ru'; launch_arguments = @('--model-id', 'f5_tts_ru'); artifact_arguments = @('--dit-weights', '--vocos-weights', '--vocab') }
                 @{ model_id = 'f5_tts_cross_lingual'; launch_arguments = @('--model-id', 'f5_tts_cross_lingual'); artifact_arguments = @('--dit-weights', '--vocos-weights', '--vocab', '--speed-weights') }
@@ -43,13 +48,19 @@ $manifest = Join-Path $project 'Cargo.toml'
 $target = Join-Path $OutputRoot 'target'
 Push-Location $OutputRoot
 try {
-    cargo '+1.100.0' build --release --locked --manifest-path $manifest --features worker --bin $definition.binary --target-dir $target
+    cargo '+1.100.0' build --release --locked --manifest-path $manifest --features worker-trt --bin $definition.binary --target-dir $target
 } finally {
     Pop-Location
 }
 $exe = Join-Path $target "release/$($definition.binary).exe"
-python (Join-Path $PSScriptRoot 'smoke_tts_worker.py') $exe $Family
+python (Join-Path $PSScriptRoot 'smoke_tts_worker.py') $exe $Family --trt
 Copy-Item -LiteralPath $exe -Destination $package
+$trtxSource = Join-Path $root 'models/fish-speech/third_party/trtx-0.9.1+rtx1.7'
+Copy-Item -LiteralPath (Join-Path $trtxSource 'LICENSE') -Destination (Join-Path $package 'TRTX-LICENSE')
+Copy-Item -LiteralPath (Join-Path $trtxSource 'LICENSE-APACHE-2.0') -Destination $package
+if ($Family -eq 'fish-speech-1.5') {
+    Copy-Item -LiteralPath (Join-Path $trtxSource 'PATCH.md') -Destination (Join-Path $package 'TRTX-PATCH.md')
+}
 [ordered]@{
     schema_version = 1
     package_id = $Family
@@ -59,7 +70,11 @@ Copy-Item -LiteralPath $exe -Destination $package
     arch = 'x86_64'
     worker_protocol = 1
     tts_contract_version = 1
-    backends = @('cuda', 'wgpu')
+    backends = @('cuda', 'wgpu', 'trt')
+    backend_arguments = @{
+        trt = @{ required = $definition.trt_required; optional = $definition.trt_optional }
+    }
+    native_runtime = Get-NativeWorkerRuntimeArguments @('cuda', 'wgpu', 'trt')
     executable = @{
         path = "$($definition.binary).exe"
         size_bytes = (Get-Item -LiteralPath $exe).Length

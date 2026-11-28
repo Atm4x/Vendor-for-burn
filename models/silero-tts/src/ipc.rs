@@ -1,3 +1,4 @@
+use native_worker_ipc::runtime::RuntimeOptions;
 use crate::{audio::wav_pcm16, runtime::SileroTts, worker::{BackendName, Input}};
 use burn::tensor::Device;
 use native_worker_ipc::{absolute_path, serve, Snapshot};
@@ -135,10 +136,14 @@ fn select_device(backend: &str, gpu_id: Option<&str>) -> Result<(Device, Option<
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    let mut runtime_options = RuntimeOptions::default();
     let mut options = BTreeMap::new();
     for pair in args.chunks(2) {
         if pair.len() != 2 || !pair[0].starts_with("--") || pair[1].starts_with("--") {
             return Err("expected --flag value pairs".into());
+        }
+        if runtime_options.accept(&pair[0], &pair[1])? {
+            continue;
         }
         if options.insert(pair[0].as_str(), pair[1].as_str()).is_some() {
             return Err(format!("duplicate option {}", pair[0]));
@@ -151,6 +156,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let output_dir = absolute_path(Path::new(take("--output-dir")?), true)?;
     let gpu_id = options.remove("--gpu-id");
     if let Some(flag) = options.keys().next() { return Err(format!("unknown option {flag}")); }
+    runtime_options.configure(&backend)?;
     let (device, gpu_id) = select_device(&backend, gpu_id)?;
     let mut worker = Worker { checkpoint, output_dir, device, backend, gpu_id, session: None };
     serve(|name, payload| worker.command(name, payload))

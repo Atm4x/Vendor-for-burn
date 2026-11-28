@@ -38,6 +38,8 @@ $manifest = [ordered]@{
     required_launch_arguments = @('--backend', '--voice', '--hubert', '--rmvpe', '--input-dir', '--output-dir')
     private_weights_included = $false
 }
+. (Join-Path $PSScriptRoot '../../tools/windows_worker_runtime.ps1')
+if ($runtime = Get-NativeWorkerRuntimeArguments $Backend) { $manifest.native_runtime = $runtime }
 if ($Backend.Count -eq 1) { $manifest.backend = $Backend[0] }
 $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $root 'worker-manifest.json') -Encoding utf8NoBOM
 Write-Host 'Worker packaged without model assets; supply explicit weight paths at launch.'

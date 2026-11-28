@@ -13,6 +13,7 @@ cubecl-backend = ["dep:cubecl"]
 cubecl-cpu = ["cubecl-backend", "cubecl/cpu"]
 cubecl-cuda = ["cubecl-backend", "cubecl/cuda"]
 worker = ["cubecl-cuda", "cubecl/wgpu", "dep:native-worker-ipc"]
+worker-trt = ["worker", "tensorrt-api", "cuda-driver"]
 
 [[bin]]
 name = "fish-speech-worker"
@@ -41,3 +42,7 @@ trtx-sys = { version = "=0.9.1", default-features = false, features = ["v_1_7"],
 native-worker-ipc = { path = "../../crates/native-worker-ipc", optional = true }
 
 [workspace]
+exclude = ["third_party/trtx-0.9.1+rtx1.7"]
+
+[patch.crates-io]
+trtx = { path = "third_party/trtx-0.9.1+rtx1.7" }

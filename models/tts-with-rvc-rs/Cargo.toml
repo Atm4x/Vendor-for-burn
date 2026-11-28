@@ -13,6 +13,7 @@ cuda = ["burn/cuda", "gpu-device-resolver/cuda"]
 wgpu = ["burn/wgpu", "gpu-device-resolver/wgpu"]
 
 [dependencies]
+native-worker-ipc = { path = "../../crates/native-worker-ipc" }
 burn = { version = "=0.22.1", default-features = false, features = ["std", "extension", "cubecl"] }
 burn-cubecl = { version = "=0.22.1", default-features = false }
 cubek = { version = "=0.3.1", default-features = false, features = ["attention", "std"] }
@@ -27,6 +28,3 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 gpu-device-resolver = { path = "../../crates/gpu-device-resolver", default-features = false }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

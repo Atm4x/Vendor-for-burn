@@ -9,4 +9,5 @@ serde_json = "1"
 sha2 = "0.10"
 uuid = { version = "1", features = ["serde", "v4"] }
 
-[workspace]
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

@@ -2969,6 +2969,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4811,8 +4812,6 @@ dependencies = [
 [[package]]
 name = "trtx"
 version = "0.9.1+rtx1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "345f47d356314a6de8d5b9f7c4b37ac2d1a72a460a93344c56778a73c9b52eaf"
 dependencies = [
  "autocxx",
  "cxx",

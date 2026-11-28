@@ -1,3 +1,4 @@
+use native_worker_ipc::runtime::RuntimeOptions;
 use burn::tensor::Device;
 use dettato_rs::{
     audio,
@@ -174,12 +175,16 @@ fn run() -> Result<(), String> {
     if args.next().as_deref() != Some("--ipc-stdio") {
         return Err("expected --ipc-stdio".into());
     }
+    let mut runtime_options = RuntimeOptions::default();
     let mut options = HashMap::new();
     while let Some(flag) = args.next() {
         let value = args
             .next()
             .filter(|value| !value.starts_with("--"))
             .ok_or_else(|| format!("missing value for {flag}"))?;
+        if runtime_options.accept(&flag, &value)? {
+            continue;
+        }
         if options.insert(flag.clone(), value).is_some() {
             return Err(format!("duplicate option {flag}"));
         }
@@ -213,6 +218,7 @@ fn run() -> Result<(), String> {
     if let Some(flag) = options.keys().next() {
         return Err(format!("unknown option {flag}"));
     }
+    runtime_options.configure(&backend)?;
     let device = device(&backend, gpu_id.as_deref())?;
     let mut worker = Worker {
         paths,

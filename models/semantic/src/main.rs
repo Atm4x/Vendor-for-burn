@@ -5,6 +5,7 @@ mod qwen;
 mod semantic;
 
 use anyhow::{Context, Result, bail, ensure};
+use native_worker_ipc::runtime::RuntimeOptions;
 use native_worker_ipc::{absolute_path, serve, validate_model_payload};
 use semantic::{Artifacts, Model, Pooling, normalize};
 use serde::Deserialize;
@@ -147,11 +148,18 @@ fn main() -> Result<()> {
         args.next().as_deref() == Some("--ipc-stdio"),
         "expected --ipc-stdio"
     );
+    let mut runtime_options = RuntimeOptions::default();
     let mut options = BTreeMap::new();
     while let Some(flag) = args.next() {
         let value = args
             .next()
             .with_context(|| format!("missing value for {flag}"))?;
+        if runtime_options
+            .accept(&flag, &value)
+            .map_err(anyhow::Error::msg)?
+        {
+            continue;
+        }
         ensure!(
             options.insert(flag, value).is_none(),
             "duplicate launch option"
@@ -227,6 +235,9 @@ fn main() -> Result<()> {
         "unknown launch options: {:?}",
         options.keys()
     );
+    runtime_options
+        .configure(&backend)
+        .map_err(anyhow::Error::msg)?;
     let mut worker = Worker {
         model_id,
         backend,

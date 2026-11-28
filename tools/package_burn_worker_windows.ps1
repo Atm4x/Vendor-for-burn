@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot "windows_worker_runtime.ps1")
 $PSNativeCommandUseErrorActionPreference = $true
 if (Test-Path -LiteralPath $OutputRoot) { throw 'Use a new staging directory' }
 $root = Split-Path $PSScriptRoot -Parent
@@ -60,6 +61,7 @@ $models = foreach ($model in $plan.models) {
     arch = 'x86_64'
     worker_protocol = 1
     execution_variants = $variants
+    native_runtime = Get-NativeWorkerRuntimeArguments @('cuda', 'wgpu')
     executable = @{
         path = "$binary.exe"
         size_bytes = (Get-Item -LiteralPath $exe).Length

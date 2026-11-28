@@ -14,6 +14,7 @@ wgpu = ["burn/wgpu"]
 model-download = ["dep:ureq"]
 
 [dependencies]
+native-worker-ipc = { path = "../../crates/native-worker-ipc" }
 burn = { version = "=0.22.1", default-features = false, features = ["std"] }
 burn-store = { version = "=0.22.1", default-features = false, features = ["std", "pytorch"] }
 burn-pack = "=0.22.1"

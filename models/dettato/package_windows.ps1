@@ -4,6 +4,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path ((Resolve-Path (Join-Path $PSScriptRoot "../..")).Path + "/tools") "windows_worker_runtime.ps1")
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CUDARC_CUDA_VERSION = '12090'
 $llvm = Join-Path $env:ProgramFiles 'LLVM/bin'
@@ -40,6 +41,7 @@ $models = foreach ($name in @('transcriber', 'evidence', 'grouper', 'drums')) {
     os = 'windows'
     arch = 'x86_64'
     worker_protocol = 1
+    native_runtime = Get-NativeWorkerRuntimeArguments @('cuda', 'wgpu')
     dettato_contract_version = 1
     backends = @('cpu', 'cuda', 'wgpu')
     executable = @{

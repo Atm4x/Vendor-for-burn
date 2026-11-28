@@ -1,3 +1,4 @@
+use native_worker_ipc::runtime::RuntimeOptions;
 use beat_this_rs::{audio, checkpoint::Checkpoint, model::BeatThisModel, predict_beats};
 use burn::tensor::Device;
 use serde::Deserialize;
@@ -245,9 +246,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut runtime_dir = None;
     let mut input_dir = None;
     let mut backend = None;
+    let mut runtime_options = RuntimeOptions::default();
     let mut selection = None;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or("missing worker launch argument")?;
+        if runtime_options.accept(&flag, &value)? {
+            continue;
+        }
         match flag.as_str() {
             "--model-dir" if model_dir.is_none() => model_dir = Some(absolute_directory(value)?),
             "--checkpoint" if checkpoint.is_none() => {
@@ -270,6 +275,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     if backend.as_deref() != Some("cpu") {
         return Err("the worker supports the cpu backend with the Burn Flex variant".into());
     }
+    runtime_options.configure("cpu")?;
     #[cfg(target_os = "windows")]
     let soxr_name = "soxr.dll";
     #[cfg(target_os = "macos")]

@@ -1,3 +1,4 @@
+use native_worker_ipc::runtime::RuntimeOptions;
 use burn::tensor::Device;
 use gigaam_rs::{
     AsrOptions, ModelKind,
@@ -511,8 +512,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut input_dir = None;
     let mut output_dir = None;
     let mut backend = None;
+    let mut runtime_options = RuntimeOptions::default();
     while let Some(flag) = args.next() {
         let value = args.next().ok_or("missing worker launch argument")?;
+        if runtime_options.accept(&flag, &value)? {
+            continue;
+        }
         match flag.as_str() {
             "--model-id" if model_id.is_none() => model_id = Some(value),
             "--model-dir" if model_dir.is_none() => model_dir = Some(absolute_directory(value)?),
@@ -535,6 +540,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let kind = ModelKind::from_model_name(&model_name).ok_or("unsupported GigaAM model kind")?;
     let backend = backend.ok_or("missing --backend")?;
+    runtime_options.configure(&backend)?;
     let (device, variant) = runtime_backend(&backend)?;
     let weights = match (checkpoint, model_dir) {
         (Some(checkpoint), None) => WeightsSource::Explicit { checkpoint, config, tokenizer, raw_tokenizer, e2e_tokenizer },
