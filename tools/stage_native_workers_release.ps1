@@ -89,13 +89,12 @@ foreach ($worker in ($Matrix | ConvertFrom-Json).include) {
 
     $previous = $packages[$worker.id]
     if ($previous -and $Revision -cne $previous.source_revision) {
-        $PSNativeCommandUseErrorActionPreference = $false
-        git -C $root merge-base --is-ancestor $Revision $previous.source_revision
-        if ($LASTEXITCODE -eq 0) {
+        $commonRevision = git -C $root merge-base $Revision $previous.source_revision
+        if ($LASTEXITCODE -ne 0) { throw "Cannot compare the published source revision for $($worker.id)" }
+        if ($commonRevision -ceq $Revision) {
             Write-Host "Skipping $($worker.id) because a newer source revision is already published"
             continue
         }
-        if ($LASTEXITCODE -ne 1) { throw "Cannot compare the published source revision for $($worker.id)" }
     }
     $digest = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($previous -and $previous.sha256 -ceq $digest) { continue }

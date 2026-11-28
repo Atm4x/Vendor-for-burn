@@ -9,10 +9,14 @@ on:
     inputs:
       worker:
         description: Windows package ID to build from main
-        required: true
+        required: false
         type: string
       version:
         description: Optional package version override (X.Y.Z)
+        required: false
+        type: string
+      publish_run:
+        description: Publish artifacts from a completed push run of this workflow on main
         required: false
         type: string
 
@@ -26,9 +30,14 @@ jobs:
   select:
     if: github.ref == 'refs/heads/main'
     runs-on: windows-2022
+    permissions:
+      contents: read
+      actions: read
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
       has_changes: ${{ steps.select.outputs.has_changes }}
+      source_run: ${{ steps.select.outputs.source_run }}
+      revision: ${{ steps.select.outputs.revision }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,17 +53,41 @@ jobs:
           PREVIOUS_SHA: ${{ github.event.before }}
           REQUESTED_WORKER: ${{ inputs.worker }}
           REQUESTED_VERSION: ${{ inputs.version }}
+          PUBLISH_RUN: ${{ inputs.publish_run }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $matrix = ./tools/select_windows_workers.ps1 -Before $env:PREVIOUS_SHA -Revision $env:GITHUB_SHA -Worker $env:REQUESTED_WORKER -Version $env:REQUESTED_VERSION
+          $PSNativeCommandUseErrorActionPreference = $true
+          $revision = $env:GITHUB_SHA
+          $sourceRun = $env:GITHUB_RUN_ID
+          if ($env:PUBLISH_RUN) {
+            if ($env:PUBLISH_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:REQUESTED_WORKER -or $env:REQUESTED_VERSION) {
+              throw 'Supply a numeric publish_run without worker or version'
+            }
+            $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:PUBLISH_RUN" | ConvertFrom-Json
+            if ($run.path -cne '.github/workflows/build-native-workers-windows.yml' -or
+                $run.head_repository.full_name -cne $env:GITHUB_REPOSITORY -or
+                $run.head_branch -cne 'main' -or $run.status -cne 'completed' -or
+                $run.event -cne 'push' -or $run.head_sha -cnotmatch '^[a-f0-9]{40}$') {
+              throw 'The artifact source must be a completed push run of this workflow on main'
+            }
+            git merge-base --is-ancestor $run.head_sha $env:GITHUB_SHA
+            $revision = $run.head_sha
+            $sourceRun = $run.id
+            $matrix = ./tools/select_windows_workers.ps1 -Revision $revision -All
+          } else {
+            $matrix = ./tools/select_windows_workers.ps1 -Before $env:PREVIOUS_SHA -Revision $revision -Worker $env:REQUESTED_WORKER -Version $env:REQUESTED_VERSION
+          }
           $hasChanges = (ConvertFrom-Json -InputObject $matrix).include.Count -gt 0
           "matrix=$matrix" >> $env:GITHUB_OUTPUT
           "has_changes=$($hasChanges.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "source_run=$sourceRun" >> $env:GITHUB_OUTPUT
+          "revision=$revision" >> $env:GITHUB_OUTPUT
           Write-Host $matrix
 
   build:
     needs: select
-    if: needs.select.outputs.has_changes == 'true'
+    if: needs.select.outputs.has_changes == 'true' && !inputs.publish_run
     runs-on: windows-2022
     timeout-minutes: 90
     strategy:
@@ -97,6 +130,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      actions: read
       id-token: write
       attestations: write
     steps:
@@ -109,12 +143,15 @@ jobs:
         with:
           pattern: windows-worker-*
           path: ${{ runner.temp }}/native-worker-inputs
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.select.outputs.source_run }}
       - name: Prepare the update against the current release index
         id: stage
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE_MATRIX: ${{ needs.select.outputs.matrix }}
+          PACKAGE_REVISION: ${{ needs.select.outputs.revision }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -129,7 +166,7 @@ jobs:
             Set-Content -LiteralPath (Join-Path $prior 'assets.json') -Encoding utf8NoBOM
           gh release download $env:WORKER_RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern 'staged-release-index.json' --dir $prior
           $staged = Join-Path $env:RUNNER_TEMP 'native-worker-release'
-          ./tools/stage_native_workers_release.ps1 -Revision $env:GITHUB_SHA -Matrix $env:PACKAGE_MATRIX -InputRoot $inputRoot -OutputRoot $staged -ExistingIndex (Join-Path $prior 'staged-release-index.json') -ExistingAssets (Join-Path $prior 'assets.json')
+          ./tools/stage_native_workers_release.ps1 -Revision $env:PACKAGE_REVISION -Matrix $env:PACKAGE_MATRIX -InputRoot $inputRoot -OutputRoot $staged -ExistingIndex (Join-Path $prior 'staged-release-index.json') -ExistingAssets (Join-Path $prior 'assets.json')
           if (Test-Path -LiteralPath (Join-Path $staged 'publication.json')) {
             "updated=true" >> $env:GITHUB_OUTPUT
           }

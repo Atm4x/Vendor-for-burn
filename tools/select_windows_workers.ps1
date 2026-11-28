@@ -2,14 +2,18 @@ param(
     [string]$Before,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$Revision,
     [string]$Worker,
-    [string]$Version
+    [string]$Version,
+    [switch]$All
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path -Parent $PSScriptRoot
-$workers = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows-worker-packages.json') -Raw | ConvertFrom-Json
-if ($Worker) {
+$workers = git -C $root show "${Revision}:tools/windows-worker-packages.json" | ConvertFrom-Json
+if ($All) {
+    if ($Worker -or $Version -or $Before) { throw 'Selecting all workers cannot be combined with another selection' }
+    $selected = $workers
+} elseif ($Worker) {
     $selected = @($workers | Where-Object id -CEQ $Worker)
     if ($selected.Count -ne 1) { throw "Unknown Windows worker '$Worker'" }
 } else {
@@ -25,11 +29,11 @@ if ($Worker) {
 }
 
 $matrix = @(foreach ($package in $selected) {
-    $versionPath = Join-Path $root ($package.directory + '/worker-version.txt')
+    $versionPath = $package.directory + '/worker-version.txt'
     $chosen = if ($Version) {
         $Version
-    } elseif (Test-Path -LiteralPath $versionPath -PathType Leaf) {
-        (Get-Content -LiteralPath $versionPath -Raw).Trim()
+    } elseif (git -C $root ls-tree --name-only $Revision -- $versionPath) {
+        (git -C $root show "${Revision}:$versionPath").Trim()
     } else {
         '1.0.0'
     }
