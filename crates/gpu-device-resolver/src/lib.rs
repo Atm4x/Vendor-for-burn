@@ -1,12 +1,6 @@
-//! Select a Burn compute device by physical GPU identity, independently of CUDA or WGPU indexes.
+//! Resolve physical GPU identity independently of the model and inference backend.
 
-use burn::tensor::{Device, PciAddress, PhysicalDevice};
 use std::{fmt, str::FromStr};
-
-#[cfg(feature = "cuda")]
-use burn::tensor::DeviceType;
-#[cfg(all(not(feature = "cuda"), feature = "wgpu"))]
-use burn::tensor::DeviceType;
 
 #[cfg(windows)]
 mod windows_pci;
@@ -27,6 +21,62 @@ impl FromStr for Backend {
             _ => Err(ResolveError::InvalidBackend(value.to_owned())),
         }
     }
+}
+
+/// Physical PCI bus address, independent of GPU API and its enumeration order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PciAddress {
+    pub domain: u32,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+impl fmt::Display for PciAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:04x}:{:02x}:{:02x}.{:x}",
+            self.domain, self.bus, self.device, self.function
+        )
+    }
+}
+
+impl FromStr for PciAddress {
+    type Err = ResolveError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = || ResolveError::InvalidId(value.to_owned());
+        if !value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return Err(invalid());
+        }
+        let (prefix, function) = value.rsplit_once('.').ok_or_else(invalid)?;
+        let mut parts = prefix.rsplitn(3, ':');
+        let device =
+            u8::from_str_radix(parts.next().ok_or_else(invalid)?, 16).map_err(|_| invalid())?;
+        let bus =
+            u8::from_str_radix(parts.next().ok_or_else(invalid)?, 16).map_err(|_| invalid())?;
+        let domain = u32::from_str_radix(parts.next().unwrap_or("0"), 16).map_err(|_| invalid())?;
+        let function = u8::from_str_radix(function, 16).map_err(|_| invalid())?;
+        if device > 31 || function > 7 {
+            return Err(invalid());
+        }
+        Ok(Self {
+            domain,
+            bus,
+            device,
+            function,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct PhysicalDevice {
+    pci_address: Option<PciAddress>,
+    luid: Option<[u8; 8]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,15 +183,15 @@ pub struct DiscoveredGpu {
 }
 
 #[derive(Debug, Clone)]
-pub struct ResolvedGpu {
-    pub device: Device,
+pub struct ResolvedGpu<T> {
+    pub device: T,
     pub info: DiscoveredGpu,
 }
 
 fn gpu_pci(physical: &PhysicalDevice) -> Option<PciAddress> {
     #[cfg(windows)]
     if let Some(luid) = physical.luid {
-        let os_pci = windows_pci::pci_from_luid(luid.bytes());
+        let os_pci = windows_pci::pci_from_luid(luid);
         if let (Some(runtime_pci), Some(os_pci)) = (physical.pci_address, os_pci) {
             if runtime_pci != os_pci {
                 return None;
@@ -154,7 +204,7 @@ fn gpu_pci(physical: &PhysicalDevice) -> Option<PciAddress> {
 
 fn info(name: String, physical: &PhysicalDevice) -> DiscoveredGpu {
     let pci = gpu_pci(physical);
-    let luid = physical.luid.map(|value| value.bytes());
+    let luid = physical.luid;
     DiscoveredGpu {
         id: pci.map(GpuId::Pci).or_else(|| luid.map(GpuId::WindowsLuid)),
         name,
@@ -166,24 +216,25 @@ fn info(name: String, physical: &PhysicalDevice) -> DiscoveredGpu {
 fn matches_gpu(id: GpuId, physical: &PhysicalDevice) -> bool {
     match id {
         GpuId::Pci(expected) => gpu_pci(physical) == Some(expected),
-        GpuId::WindowsLuid(expected) => {
-            physical.luid.is_some_and(|value| value.bytes() == expected)
-        }
+        GpuId::WindowsLuid(expected) => physical.luid == Some(expected),
     }
 }
 
-fn choose_unique<T>(
+fn select<T>(
     backend: Backend,
     id: GpuId,
-    candidates: impl IntoIterator<Item = (T, PhysicalDevice)>,
-) -> Result<T, ResolveError> {
+    candidates: impl IntoIterator<Item = (T, String, PhysicalDevice)>,
+) -> Result<ResolvedGpu<T>, ResolveError> {
     let mut matches = candidates
         .into_iter()
-        .filter_map(|(value, physical)| matches_gpu(id, &physical).then_some(value));
+        .filter(|(_, _, physical)| matches_gpu(id, physical));
     let first = matches.next();
     let extra = matches.count();
     match (first, extra) {
-        (Some(value), 0) => Ok(value),
+        (Some((device, name, physical)), 0) => Ok(ResolvedGpu {
+            device,
+            info: info(name, &physical),
+        }),
         (Some(_), _) => Err(ResolveError::AmbiguousDevice {
             backend,
             id,
@@ -193,68 +244,39 @@ fn choose_unique<T>(
     }
 }
 
-fn enumerate_backend(backend: Backend) -> Result<Vec<Device>, ResolveError> {
-    match backend {
-        #[cfg(feature = "cuda")]
-        Backend::Cuda => {
-            std::panic::catch_unwind(|| Device::enumerate(DeviceType::Cuda).into_vec())
-                .map_err(|_| ResolveError::EnumerationFailed(backend))
-        }
-        #[cfg(feature = "wgpu")]
-        Backend::Wgpu => {
-            std::panic::catch_unwind(|| Device::enumerate(DeviceType::Wgpu).into_vec())
-                .map_err(|_| ResolveError::EnumerationFailed(backend))
-        }
-        #[cfg(not(feature = "cuda"))]
-        Backend::Cuda => Err(ResolveError::BackendNotCompiled(backend)),
-        #[cfg(not(feature = "wgpu"))]
-        Backend::Wgpu => Err(ResolveError::BackendNotCompiled(backend)),
-    }
-}
+#[cfg(any(feature = "cubecl-cuda", feature = "cubecl-wgpu"))]
+mod cubecl_adapter;
+#[cfg(any(feature = "cubecl-cuda", feature = "cubecl-wgpu"))]
+pub use cubecl_adapter::{WgpuApi, enumerate_cubecl, resolve_cubecl};
 
-/// Enumerate the devices exposed by one compiled compute backend.
-/// The PCI ID comes from the runtime or, on Windows, from D3DKMT using the runtime's LUID.
-/// Entries with no reported physical identifier cannot be selected by physical GPU ID.
-/// Device creation happens only when the result is subsequently passed to `resolve`.
-pub fn enumerate(backend: Backend) -> Result<Vec<DiscoveredGpu>, ResolveError> {
-    let devices = enumerate_backend(backend)?;
-    Ok(devices
-        .into_iter()
-        .filter_map(|device| {
-            let identity = device.identity()?;
-            let physical = identity.physical?;
-            Some(info(identity.name, &physical))
-        })
-        .collect())
-}
+#[cfg(feature = "burn-adapter")]
+mod burn_adapter;
+#[cfg(feature = "burn-adapter")]
+pub use burn_adapter::{enumerate_burn, resolve_burn};
 
-/// Resolve exactly one physical GPU through the chosen backend. Never selects index 0 as fallback.
-pub fn resolve(backend: Backend, id: GpuId) -> Result<ResolvedGpu, ResolveError> {
-    let mut entries = Vec::new();
-    for device in enumerate_backend(backend)? {
-        if let Some(identity) = device.identity() {
-            if let Some(physical) = identity.physical {
-                entries.push(((device, identity.name), physical));
-            }
-        }
-    }
-    let (device, name) = choose_unique(backend, id, entries)?;
-    let physical = device
-        .identity()
-        .and_then(|entry| entry.physical)
-        .ok_or(ResolveError::DeviceNotFound { backend, id })?;
-    if !matches_gpu(id, &physical) {
-        return Err(ResolveError::DeviceNotFound { backend, id });
-    }
-    Ok(ResolvedGpu {
-        device,
-        info: info(name, &physical),
-    })
-}
+#[cfg(feature = "trt")]
+mod trt_adapter;
+#[cfg(feature = "trt")]
+pub use trt_adapter::resolve_cuda_ordinal;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn choose_unique<T>(
+        backend: Backend,
+        id: GpuId,
+        candidates: impl IntoIterator<Item = (T, PhysicalDevice)>,
+    ) -> Result<T, ResolveError> {
+        select(
+            backend,
+            id,
+            candidates
+                .into_iter()
+                .map(|(device, physical)| (device, String::new(), physical)),
+        )
+        .map(|resolved| resolved.device)
+    }
 
     fn card(pci: &str) -> PhysicalDevice {
         let mut device = PhysicalDevice::default();
@@ -326,11 +348,10 @@ mod tests {
 
     #[test]
     fn luid_only_match_is_exact() {
-        use burn::tensor::AdapterLuid;
         let mut first = PhysicalDevice::default();
-        first.luid = Some(AdapterLuid::new([1; 8]));
+        first.luid = Some([1; 8]);
         let mut second = PhysicalDevice::default();
-        second.luid = Some(AdapterLuid::new([2; 8]));
+        second.luid = Some([2; 8]);
         assert_eq!(
             choose_unique(
                 Backend::Wgpu,

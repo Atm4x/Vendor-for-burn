@@ -3330,6 +3330,8 @@ name = "gpu-device-resolver"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "cubecl",
+ "cudarc",
  "windows-sys 0.61.2",
 ]
 

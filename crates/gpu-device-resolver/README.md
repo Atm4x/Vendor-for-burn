@@ -1,24 +1,38 @@
 # gpu-device-resolver
 
-Small Rust SDK for selecting an **exact physical GPU** in Burn/CubeCL without exposing runtime-specific device indices to the caller.
+Small Rust SDK for selecting an **exact physical GPU** independently of inference backends without exposing runtime-specific device indices to the caller.
 
 The caller owns an OS-provided identifier: `pci:0000:01:00.0`. A Windows session-local `luid:7856341201000000` is supported as a second, non-persistent selector. Both refer to physical devices; neither encodes a CUDA/WGPU index.
 
 ## API
 
 ```rust
-use gpu_device_resolver::{Backend, GpuId, enumerate, resolve};
+use gpu_device_resolver::{Backend, GpuId, enumerate_burn, resolve_burn};
 
 let pci: GpuId = "pci:0000:01:00.0".parse()?;
-let selected = resolve(Backend::Cuda, pci)?;
+let selected = resolve_burn(Backend::Cuda, pci)?;
 let device = selected.device;
 ```
 
-`enumerate(Backend::Wgpu)` returns names and available PCI/LUID identifiers. The worker chooses the backend, not the caller of the physical device selector. `resolve` uses Burn's backend-specific enumeration and CubeCL's physical identity, requiring **exactly one match**. No fallback to GPU 0, no matching on model name, no assumed equivalence of CUDA and WGPU indices.
+`enumerate_burn(Backend::Wgpu)` returns names and available PCI/LUID identifiers. The worker chooses the backend, not the caller of the physical device selector. All adapters use the same strict physical-identity matching policy, requiring **exactly one match**. No fallback to GPU 0, no matching on model name, no assumed equivalence of CUDA and WGPU indices.
 
 On Windows, some WGPU DX12 adapters expose only a LUID. The SDK asks the OS via `D3DKMTOpenAdapterFromLuid` and `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERADDRESS)` for its PCI bus/device/function. That query does not report the PCI domain, so the Windows mapping uses domain 0. When an identifier is not discoverable, the request **fails closed**. Windows LUID changes after reboot, and a PCI address can change with PCI topology; neither is a permanent serial number.
 
 If a backend exposes multiple entries for the same physical card, the resolver refuses the ambiguous selection. For machines with virtualized GPUs or driver limitations that hide the physical identity, no attempt is made to guess by GPU brand or memory size.
+
+## Runtime adapters
+
+The default crate has no Burn, CubeCL or CUDA dependency. Enable only the features used by the executable:
+
+| Features | Entry point | Result |
+|---|---|---|
+| `cuda`, `wgpu` | `resolve_burn(backend, id)` | Burn device |
+| `cubecl-cuda`, `cubecl-wgpu` | `resolve_cubecl(backend, id, api)` | Native CubeCL device |
+| `trt` | `resolve_cuda_ordinal(id)` | CUDA driver ordinal for TensorRT |
+
+`WgpuApi::Vulkan` preserves explicit Vulkan selection in Fish Speech; `Auto` preserves Burn's existing API choice. CUDA ordinals are process-relative and must not be persisted as hardware identifiers. TensorRT binds the ordinal on each context/engine creation thread.
+
+Resolve once at worker startup, before model loading. An omitted `--gpu-id` preserves the previous default; an explicit selector never falls back. CPU rejects GPU selectors. Whisper, GigaAM, OmniVoice, Silero, RVC, Fish Speech and F5 IPC workers support this contract. Existing Dettato integration uses the Burn adapter. Fish Speech's legacy `--gpu-index` cannot be combined with `--gpu-id`.
 
 ## RVC
 
@@ -33,4 +47,4 @@ The physical GPU ID is optional for backwards compatibility; when provided it is
 
 ## Validation
 
-Offline unit tests cover invalid selectors, exact matching between identical GPU models, duplicates, and no fallback. Linux compilation cannot prove Windows D3DKMT behavior or CUDA/WGPU selection on a multi-GPU Windows machine. The Windows CI checks compilation and those unit tests. Hardware acceptance requires `list-gpus`, positive and negative GPU selectors, and verification that the output was generated on the chosen card on a machine with at least two GPUs.
+Offline unit tests cover invalid selectors, exact matching between identical GPU models, duplicates, and no fallback. Linux compilation cannot prove Windows D3DKMT behavior or CUDA/WGPU selection on a multi-GPU Windows machine. Windows CI and physical multi-GPU acceptance must be run separately. Hardware acceptance requires `list-gpus`, positive and negative GPU selectors, and verification that the output was generated on the chosen card on a machine with at least two GPUs.

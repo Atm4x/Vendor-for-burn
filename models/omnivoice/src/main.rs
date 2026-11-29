@@ -103,6 +103,7 @@ struct Worker {
     output: PathBuf,
     device: Device,
     backend: String,
+    gpu_id: Option<String>,
     model: Option<OmniVoiceModel>,
     ready: bool,
 }
@@ -121,7 +122,7 @@ impl Worker {
                     (true, false) => "loaded",
                     _ => "started",
                 };
-                Ok(json!({"phase":phase,"backend":self.backend,"model_id":self.model_id}))
+                Ok(json!({"phase":phase,"backend":self.backend,"gpu_id":self.gpu_id,"model_id":self.model_id}))
             }
             "load" => {
                 ensure!(self.model.is_none(), "model is already loaded");
@@ -246,14 +247,21 @@ fn main() -> Result<()> {
         .filter(|id| !id.trim().is_empty())
         .context("missing --model-id")?;
     let backend = options.remove("--backend").context("missing --backend")?;
+    let gpu_id = options.remove("--gpu-id");
     runtime_options
         .configure(&backend)
         .map_err(anyhow::Error::msg)?;
-    let device = match backend.as_str() {
-        "cpu" => Device::flex(),
-        "cuda" => Device::cuda(0),
-        "wgpu" => Device::wgpu(Default::default()),
-        _ => bail!("unsupported backend {backend}"),
+    let (device, gpu_id) = if let Some(raw) = gpu_id {
+        let id: gpu_device_resolver::GpuId = raw.parse()?;
+        let resolved = gpu_device_resolver::resolve_burn(backend.parse()?, id)?;
+        (resolved.device, Some(id.to_string()))
+    } else {
+        (match backend.as_str() {
+            "cpu" => Device::flex(),
+            "cuda" => Device::cuda(0),
+            "wgpu" => Device::wgpu(Default::default()),
+            _ => bail!("unsupported backend {backend}"),
+        }, None)
     };
     let mut path = |flag: &str, directory| -> Result<PathBuf> {
         let value = options
@@ -275,6 +283,7 @@ fn main() -> Result<()> {
         output: path("--output-dir", true)?,
         device,
         backend,
+        gpu_id,
         model: None,
         ready: false,
     };

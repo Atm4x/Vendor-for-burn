@@ -40,6 +40,13 @@ with tempfile.TemporaryDirectory(prefix="tts-worker-") as directory:
                 for command, _ in schedule]
     payload = "".join(json.dumps(request) + "\n" for request in requests)
     for launch in launches:
+        invalid = subprocess.run(launch + ["--gpu-id", "not-a-physical-gpu"], input="",
+                                 encoding="utf-8", capture_output=True, timeout=45)
+        assert invalid.returncode != 0 and not invalid.stdout, invalid
+        if family == "fish-speech-1.5":
+            conflicting = subprocess.run(launch + ["--gpu-id", "pci:0000:01:00.0", "--gpu-index", "0"],
+                                         input="", encoding="utf-8", capture_output=True, timeout=45)
+            assert conflicting.returncode != 0 and not conflicting.stdout, conflicting
         result = subprocess.run(launch, input=payload, encoding="utf-8",
                                 capture_output=True, timeout=45, check=True)
         replies = [json.loads(line) for line in result.stdout.splitlines()]

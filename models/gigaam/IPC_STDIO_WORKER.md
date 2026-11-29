@@ -12,6 +12,8 @@ Pass absolute paths for each artifact. Use --checkpoint for weights, --config fo
 
 As with Beat This!, `--model-dir` and `--input-dir` must be absolute, existing, non-symlink directories. `--runtime-dir` is accepted for host launch compatibility but is optional (GigaAM's native WAV/FLAC decoder needs no SoXR). `--output-dir` is required only for SSL embedding results, also an existing, absolute, non-symlink directory. `--backend` is mandatory (`cuda` when compiled with CUDA, `cpu` when built with Flex or CubeCL CPU). A CPU/Flex build advertises `burn_flex_cpu_fp32`, CUDA advertises `burn_cubecl_cuda_fp32`. An unsupported backend fails at launch without writing to stdout.
 
+GPU backends accept optional `--gpu-id pci:0000:01:00.0` or `--gpu-id luid:7856341201000000`. The shared resolver rejects missing, ambiguous, invalid or CPU selectors at startup. `status.gpu_id` reports the canonical requested selector, or null for the historical default. Changing the device requires a new process.
+
 Each worker package identifies **one registered model** via `--model-id` (`gigaam_v3_ctc`, `gigaam_v3_e2e_ctc`, `gigaam_v3_e2e_rnnt`, `gigaam_v3_ssl`, `gigaam_emo`, and other registered GigaAM model families). `load` cannot switch to a different model ID. The expected checkpoint is `<model-name>.ckpt` inside `--model-dir`; the synthetic fixture names `model.ckpt` and `model.safetensors` are also supported with their explicit `config.json`. Matching tokenizer files must be in the model directory for E2E and other tokenizer-based checkpoints.
 
 ## Framing and lifecycle

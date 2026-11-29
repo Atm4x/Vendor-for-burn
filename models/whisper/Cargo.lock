@@ -612,6 +612,7 @@ dependencies = [
  "burn-std",
  "burn-store",
  "burn-vision",
+ "cubecl",
 ]
 
 [[package]]
@@ -3053,6 +3054,15 @@ dependencies = [
  "presser",
  "thiserror 2.0.21",
  "windows",
+]
+
+[[package]]
+name = "gpu-device-resolver"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "cubecl",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6949,6 +6959,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "burn",
+ "gpu-device-resolver",
  "native-worker-audio",
  "native-worker-ipc",
  "rustfft",

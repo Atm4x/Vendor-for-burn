@@ -127,7 +127,7 @@ fn select_device(backend: &str, gpu_id: Option<&str>) -> Result<(Device, Option<
     if let Some(id) = gpu_id {
         let target: gpu_device_resolver::Backend = backend.parse().map_err(|e: gpu_device_resolver::ResolveError| e.to_string())?;
         let id: gpu_device_resolver::GpuId = id.parse().map_err(|e: gpu_device_resolver::ResolveError| e.to_string())?;
-        let resolved = gpu_device_resolver::resolve(target, id).map_err(|e| e.to_string())?;
+        let resolved = gpu_device_resolver::resolve_burn(target, id).map_err(|e| e.to_string())?;
         return Ok((resolved.device, Some(id.to_string())));
     }
     #[cfg(not(any(feature = "cubecl-cuda", feature = "cubecl-wgpu")))]

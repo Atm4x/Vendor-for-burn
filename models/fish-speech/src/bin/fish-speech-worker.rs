@@ -1,6 +1,6 @@
 use cubecl::{
     Device,
-    ir::PciAddress,
+    device::CudaDevice,
     wgpu::{WgpuBackend, WgpuDevice, WgpuDeviceKind},
 };
 use fish_speech_core::{
@@ -29,19 +29,19 @@ use std::{
 mod trt;
 
 enum Backend {
-    Cuda,
-    Wgpu,
+    Cuda(Device),
+    Wgpu(Device),
     #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
-    Trt(trt::TrtLaunch),
+    Trt { config: trt::TrtLaunch, ordinal: usize },
 }
 
 impl Backend {
     fn name(&self) -> &str {
         match self {
-            Self::Cuda => "cuda",
-            Self::Wgpu => "wgpu",
+            Self::Cuda(_) => "cuda",
+            Self::Wgpu(_) => "wgpu",
             #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
-            Self::Trt(_) => "trt",
+            Self::Trt { .. } => "trt",
         }
     }
 }
@@ -80,7 +80,7 @@ struct Infer {
 struct Worker {
     backend: Backend,
     gpu_index: usize,
-    gpu_pci: Option<PciAddress>,
+    gpu_id: Option<String>,
     seed: u64,
     paths: ModelPaths,
     semantic_weights: Option<PathBuf>,
@@ -91,52 +91,15 @@ struct Worker {
     ready: bool,
 }
 
-fn vulkan_device(pci: PciAddress) -> Result<Device, String> {
-    let mut selected = None;
-    for kind in [
-        WgpuDeviceKind::DiscreteGpu(0),
-        WgpuDeviceKind::IntegratedGpu(0),
-        WgpuDeviceKind::VirtualGpu(0),
-        WgpuDeviceKind::Other(0),
-    ] {
-        let prototype = Device::Wgpu(WgpuDevice::new(kind).on(WgpuBackend::Vulkan));
-        for id in Device::enumerate(prototype.to_id()) {
-            let device = Device::from_id(id);
-            let client = device.client();
-            let actual = client
-                .properties()
-                .identity
-                .physical
-                .as_ref()
-                .and_then(|card| card.pci_address);
-            if actual == Some(pci) && selected.replace(device).is_some() {
-                return Err(format!("Multiple Vulkan devices report PCI address {pci}"));
-            }
-        }
-    }
-    selected.ok_or_else(|| format!("No Vulkan device reports PCI address {pci}"))
-}
-
 impl Worker {
     fn load_backend(&self, weights: LoadedFishArtifacts) -> Result<Runtime, String> {
         let device = match &self.backend {
-            Backend::Cuda => {
-                cubecl::Device::cuda(self.gpu_index).map_err(|error| error.to_string())?
-            }
-            Backend::Wgpu => match self.gpu_pci {
-                Some(pci) => vulkan_device(pci)?,
-                None => Device::Wgpu(
-                    WgpuDevice::new(WgpuDeviceKind::DiscreteGpu(self.gpu_index))
-                        .on(WgpuBackend::Vulkan),
-                ),
-            },
+            Backend::Cuda(device) if self.gpu_id.is_some() => device.clone(),
+            Backend::Cuda(_) => Device::cuda(self.gpu_index).map_err(|error| error.to_string())?,
+            Backend::Wgpu(device) => device.clone(),
             #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
-            Backend::Trt(config) => {
-                return Ok(Runtime::Trt(Box::new(config.load(
-                    weights,
-                    self.gpu_index,
-                    self.seed,
-                )?)));
+            Backend::Trt { config, ordinal } => {
+                return Ok(Runtime::Trt(Box::new(config.load(weights, *ordinal, self.seed)?)));
             }
         };
         let model = weights
@@ -180,8 +143,8 @@ impl Worker {
             }
             "status" => Ok(
                 json!({"phase": if self.ready {"ready"} else if self.model.is_some() {"loaded"} else {"started"},
-                "backend":self.backend.name(),"gpu_index":self.gpu_pci.is_none().then_some(self.gpu_index),
-                "gpu_id":self.gpu_pci.map(|pci|format!("pci:{pci}")),"seed":self.seed}),
+                "backend":self.backend.name(),"gpu_index":self.gpu_id.is_none().then_some(self.gpu_index),
+                "gpu_id":self.gpu_id,"seed":self.seed}),
             ),
             "infer" => {
                 let model = self
@@ -311,19 +274,14 @@ fn run() -> Result<(), String> {
             .ok_or_else(|| format!("missing {name}"))
     };
     let backend_arg = take("--backend")?;
-    let backend = match backend_arg.as_str() {
-        "cuda" => Backend::Cuda,
-        "wgpu" => Backend::Wgpu,
+    match backend_arg.as_str() {
+        "cuda" | "wgpu" => {},
         #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
-        "trt" => Backend::Trt(trt::TrtLaunch {
-            library: absolute_path(Path::new(&take("--trt-dll")?), false)?,
-            cache: absolute_path(Path::new(&take("--trt-cache-dir")?), true)?,
-            cuda_runtime: None,
-        }),
+        "trt" => {},
         #[cfg(not(all(feature = "cuda-driver", feature = "tensorrt-api")))]
         "trt" => return Err("this executable was built without worker-trt".into()),
         _ => return Err(format!("unsupported backend: {backend_arg}")),
-    };
+    }
     let firefly_config = absolute_path(Path::new(&take("--firefly-config")?), false)?;
     let (paths, semantic_weights, firefly_weights) = if legacy_layout {
         (
@@ -375,49 +333,56 @@ fn run() -> Result<(), String> {
         .remove("--gpu-index")
         .map(|value| value.parse::<usize>().map_err(|_| "invalid --gpu-index"))
         .transpose()?;
-    let gpu_pci = options
-        .remove("--gpu-id")
-        .map(|value| {
-            if backend_arg != "wgpu" || gpu_index.is_some() {
-                return Err(
-                    "--gpu-id requires --backend wgpu and cannot be combined with --gpu-index",
-                );
-            }
-            value
-                .strip_prefix("pci:")
-                .and_then(|pci| pci.parse::<PciAddress>().ok())
-                .filter(|pci| pci.device <= 31 && pci.function <= 7)
-                .ok_or("expected --gpu-id pci:0000:01:00.0")
-        })
-        .transpose()?;
+    let gpu_id = options.remove("--gpu-id").map(|raw| raw.parse::<gpu_device_resolver::GpuId>().map_err(|e| e.to_string())).transpose()?;
+    if gpu_id.is_some() && gpu_index.is_some() {
+        return Err("--gpu-id cannot be combined with --gpu-index".into());
+    }
     let seed = options
         .remove("--seed")
         .map(|value| value.parse::<u64>().map_err(|_| "invalid --seed"))
         .transpose()?
         .unwrap_or(42);
-    #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
-    let backend = match backend {
-        Backend::Trt(mut launch) => {
-            launch.cuda_runtime = options
-                .remove("--cuda-runtime-dll")
-                .map(|path| absolute_path(Path::new(&path), false))
-                .transpose()?;
-            Backend::Trt(launch)
+    runtime_options.configure(if backend_arg == "trt" { "cuda" } else { &backend_arg })?;
+    let mut ordinal = gpu_index.unwrap_or_default();
+    let backend = match backend_arg.as_str() {
+        "cuda" | "wgpu" => {
+            let device = if let Some(id) = gpu_id {
+                gpu_device_resolver::resolve_cubecl(
+                    backend_arg.parse::<gpu_device_resolver::Backend>().map_err(|e| e.to_string())?,
+                    id,
+                    gpu_device_resolver::WgpuApi::Vulkan,
+                ).map_err(|e| e.to_string())?.device
+            } else if backend_arg == "cuda" {
+                Device::Cuda(CudaDevice::new(ordinal))
+            } else {
+                Device::Wgpu(WgpuDevice::new(WgpuDeviceKind::DiscreteGpu(ordinal)).on(WgpuBackend::Vulkan))
+            };
+            if backend_arg == "cuda" { Backend::Cuda(device) } else { Backend::Wgpu(device) }
         }
-        backend => backend,
+        #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
+        "trt" => {
+            let mut path = |flag: &str, directory: bool| {
+                let value = options.remove(flag).ok_or_else(|| format!("missing {flag}"))?;
+                absolute_path(Path::new(&value), directory)
+            };
+            let library = path("--trt-dll", false)?;
+            let cache = path("--trt-cache-dir", true)?;
+            let cuda_runtime = options.remove("--cuda-runtime-dll")
+                .map(|value| absolute_path(Path::new(&value), false)).transpose()?;
+            if let Some(id) = gpu_id {
+                ordinal = gpu_device_resolver::resolve_cuda_ordinal(id).map_err(|e| e.to_string())?.device;
+            }
+            Backend::Trt { config: trt::TrtLaunch { library, cache, cuda_runtime }, ordinal }
+        }
+        _ => return Err(format!("unsupported backend: {backend_arg}")),
     };
     if let Some(flag) = options.keys().next() {
         return Err(format!("unknown option {flag}"));
     }
-    runtime_options.configure(if backend_arg == "trt" {
-        "cuda"
-    } else {
-        &backend_arg
-    })?;
     let mut worker = Worker {
         backend,
-        gpu_index: gpu_index.unwrap_or_default(),
-        gpu_pci,
+        gpu_index: ordinal,
+        gpu_id: gpu_id.map(|id| id.to_string()),
         seed,
         paths,
         semantic_weights,

@@ -28,7 +28,7 @@ half = "=2.7.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 native-worker-ipc = { path = "../../crates/native-worker-ipc" }
-gpu-device-resolver = { path = "../../crates/gpu-device-resolver", default-features = false }
+gpu-device-resolver = { path = "../../crates/gpu-device-resolver", default-features = false, features = ["burn-adapter"] }
 
 [workspace]
 

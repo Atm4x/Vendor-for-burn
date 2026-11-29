@@ -1,4 +1,4 @@
-use burn::tensor::PciAddress;
+use crate::PciAddress;
 use windows_sys::{
     Wdk::Graphics::Direct3D::{
         D3DKMT_ADAPTERADDRESS, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID,

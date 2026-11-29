@@ -21,6 +21,7 @@ use native_worker_ipc::runtime::configure_native_libraries;
 pub struct Libraries {
     pub tensorrt: PathBuf,
     pub cuda: PathBuf,
+    pub ordinal: usize,
 }
 
 pub struct TrtRuntime {
@@ -53,6 +54,7 @@ impl TrtRuntime {
         vocab: &Path,
         speed: Option<&Path>,
     ) -> Result<Self> {
+        CudaRuntimeIo::select_device(&libraries.cuda, libraries.ordinal)?;
         CudaRuntimeIo::load_tensorrt_rtx(&libraries.tensorrt)?;
         CudaRuntimeIo::open(&libraries.cuda)?;
         let vocabulary = Vocabulary::from_path(vocab)?;
@@ -64,6 +66,7 @@ impl TrtRuntime {
             tensorrt_rtx: libraries.tensorrt.clone(),
             vocabulary_size: vocabulary.size(),
             workspace_bytes: 512 << 20,
+            device_ordinal: libraries.ordinal,
         })?
         .with_attention_precision(TrtAttentionPrecision::FusedFp16);
         factory.validate_model()?;

@@ -14,7 +14,7 @@ $definition = switch ($Family) {
             project = 'models/fish-speech'
             binary = 'fish-speech-worker'
             trt_required = @('--trt-dll', '--trt-cache-dir')
-            trt_optional = @('--cuda-runtime-dll')
+            trt_optional = @('--cuda-runtime-dll', '--gpu-index', '--gpu-id')
             models = @(@{
                 model_id = 'fish_speech_1_5'
                 artifact_arguments = @('--semantic-config', '--semantic-tokenizer', '--semantic-manifest', '--semantic-weights', '--firefly-config', '--firefly-manifest', '--firefly-weights')
@@ -26,7 +26,7 @@ $definition = switch ($Family) {
             project = 'models/f5_tts'
             binary = 'f5-tts-worker'
             trt_required = @('--trt-dll', '--cuda-runtime-dll')
-            trt_optional = @()
+            trt_optional = @('--gpu-id')
             models = @(
                 @{ model_id = 'f5_tts_ru'; launch_arguments = @('--model-id', 'f5_tts_ru'); artifact_arguments = @('--dit-weights', '--vocos-weights', '--vocab') }
                 @{ model_id = 'f5_tts_cross_lingual'; launch_arguments = @('--model-id', 'f5_tts_cross_lingual'); artifact_arguments = @('--dit-weights', '--vocos-weights', '--vocab', '--speed-weights') }
@@ -61,11 +61,12 @@ Copy-Item -LiteralPath (Join-Path $trtxSource 'LICENSE-APACHE-2.0') -Destination
 if ($Family -eq 'fish-speech-1.5') {
     Copy-Item -LiteralPath (Join-Path $trtxSource 'PATCH.md') -Destination (Join-Path $package 'TRTX-PATCH.md')
 }
+$gpuOptional = @('--gpu-id')
+if ($Family -eq 'fish-speech-1.5') { $gpuOptional += '--gpu-index' }
 $backendArguments = @{
+    cuda = @{ required = @(); optional = $gpuOptional }
+    wgpu = @{ required = @(); optional = $gpuOptional }
     trt = @{ required = $definition.trt_required; optional = $definition.trt_optional }
-}
-if ($Family -eq 'fish-speech-1.5') {
-    $backendArguments.wgpu = @{ required = @(); optional = @('--gpu-id') }
 }
 [ordered]@{
     schema_version = 1

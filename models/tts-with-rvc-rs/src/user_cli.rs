@@ -102,7 +102,7 @@ pub(crate) fn run_named(command: &str, args: impl Iterator<Item=String>) -> Resu
         let backend = args.collect::<Vec<_>>();
         if backend.len() != 1 { return Err("usage: list-gpus cuda|wgpu".into()); }
         let backend = backend[0].parse::<gpu_device_resolver::Backend>().map_err(|e|e.to_string())?;
-        let available = gpu_device_resolver::enumerate(backend).map_err(|e|e.to_string())?;
+        let available = gpu_device_resolver::enumerate_burn(backend).map_err(|e|e.to_string())?;
         for gpu in available {
             println!("id={} name={} pci={} luid={}",
                 gpu.id.map(|id| id.to_string()).unwrap_or_else(|| "unavailable".into()),

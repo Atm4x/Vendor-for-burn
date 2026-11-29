@@ -35,6 +35,15 @@ pub struct CudaRuntimeIo {
 }
 
 impl CudaRuntimeIo {
+    pub fn select_device(path: impl AsRef<OsStr>, ordinal: usize) -> Result<()> {
+        let ordinal = i32::try_from(ordinal).map_err(|_| F5Error::InvalidConfiguration("Invalid CUDA device ordinal"))?;
+        let library = unsafe { Library::new(path) }.map_err(|e| F5Error::ModelExecution(format!("CUDA runtime library: {e}")))?;
+        unsafe {
+            let set = library.get::<unsafe extern "C" fn(i32) -> i32>(b"cudaSetDevice\0").map_err(|e| F5Error::ModelExecution(format!("CUDA runtime symbol: {e}")))?;
+            check_cuda(set(ordinal), "cudaSetDevice")
+        }
+    }
+
     /// The supplied path must name the exact CUDA Runtime shared library used for this session.
     pub fn open(path: impl AsRef<OsStr>) -> Result<Self> {
         let library = unsafe { Library::new(path) }

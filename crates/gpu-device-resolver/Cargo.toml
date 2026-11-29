@@ -3,17 +3,23 @@ name = "gpu-device-resolver"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Exact physical GPU selector for Burn/CubeCL devices"
+description = "Exact physical GPU selector with optional Burn, CubeCL and CUDA ordinal adapters"
 license = "MIT OR Apache-2.0"
 
 [features]
-default = ["cpu"]
-cpu = ["burn/cpu"]
-cuda = ["burn/cuda"]
-wgpu = ["burn/wgpu"]
+default = []
+burn-adapter = ["dep:burn"]
+cpu = ["burn-adapter", "burn/cpu"]
+cuda = ["burn-adapter", "burn/cuda", "cubecl-cuda"]
+wgpu = ["burn-adapter", "burn/wgpu", "cubecl-wgpu"]
+cubecl-cuda = ["dep:cubecl", "cubecl/cuda"]
+cubecl-wgpu = ["dep:cubecl", "cubecl/wgpu"]
+trt = ["dep:cudarc"]
 
 [dependencies]
-burn = { version = "=0.22.1", default-features = false, features = ["std", "cubecl"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "cubecl"], optional = true }
+cubecl = { version = "0.11.3", default-features = false, features = ["std"], optional = true }
+cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12090"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Wdk_Graphics_Direct3D", "Win32_Foundation"] }

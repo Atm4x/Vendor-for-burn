@@ -155,7 +155,7 @@ fn device(backend: &str, gpu: Option<&str>) -> Result<Device, String> {
         let id = id
             .parse()
             .map_err(|error: gpu_device_resolver::ResolveError| error.to_string())?;
-        return gpu_device_resolver::resolve(target, id)
+        return gpu_device_resolver::resolve_burn(target, id)
             .map(|gpu| gpu.device)
             .map_err(|error| error.to_string());
     }

@@ -2,7 +2,7 @@
 
 ## Windows worker 1.0.1
 
-On WGPU, pass `--gpu-id pci:0000:01:00.0` with the chosen card's address. The worker uses Vulkan and matches the address on the Vulkan adapter itself. A missing or ambiguous match fails startup. CUDA and TensorRT keep `--gpu-index`, which refers to a CUDA ordinal. The Windows manifest advertises `--gpu-id` for WGPU.
+On CUDA, WGPU and TensorRT, pass `--gpu-id pci:0000:01:00.0` or a session-local Windows `luid:` selector. The shared GPU resolver maps physical identity to a direct CubeCL device or CUDA driver ordinal. WGPU remains pinned to Vulkan. The existing `--gpu-index` remains supported when no physical selector is passed; the two flags are mutually exclusive. Missing or ambiguous physical matches fail startup before model weights are loaded.
 
 The ignored test `resolves_exact_vulkan_pci` takes `FISH_TEST_VULKAN_PCI` and verifies that the selected CubeCL device reports the same PCI address. It also checks rejection of an absent address.
 

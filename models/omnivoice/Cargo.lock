@@ -612,6 +612,7 @@ dependencies = [
  "burn-std",
  "burn-store",
  "burn-vision",
+ "cubecl",
 ]
 
 [[package]]
@@ -3056,6 +3057,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpu-device-resolver"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "cubecl",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4386,6 +4396,7 @@ dependencies = [
  "anyhow",
  "burn",
  "burn-store",
+ "gpu-device-resolver",
  "native-burn-qwen3",
  "native-worker-audio",
  "native-worker-ipc",

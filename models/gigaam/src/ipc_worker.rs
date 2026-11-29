@@ -129,6 +129,7 @@ struct Worker {
     input_dir: PathBuf,
     output_dir: Option<PathBuf>,
     backend: String,
+    gpu_id: Option<String>,
     variant: &'static str,
     device: Device,
     model: Option<GigaAmService>,
@@ -226,6 +227,7 @@ impl Worker {
                 "phase": if self.warm { "ready" } else if self.model.is_some() { "loaded" } else { "started" },
                 "model_id": self.model_id,
                 "backend": self.backend,
+                "gpu_id": self.gpu_id,
                 "variant": self.variant,
                 "active_stream": self.stream.as_ref().map(|s| s.id),
             })),
@@ -512,6 +514,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut input_dir = None;
     let mut output_dir = None;
     let mut backend = None;
+    let mut gpu_id = None;
     let mut runtime_options = RuntimeOptions::default();
     while let Some(flag) = args.next() {
         let value = args.next().ok_or("missing worker launch argument")?;
@@ -530,6 +533,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--input-dir" if input_dir.is_none() => input_dir = Some(absolute_directory(value)?),
             "--output-dir" if output_dir.is_none() => output_dir = Some(absolute_directory(value)?),
             "--backend" if backend.is_none() => backend = Some(value),
+            "--gpu-id" if gpu_id.is_none() => gpu_id = Some(value),
             _ => return Err("unknown or duplicate worker launch argument".into()),
         }
     }
@@ -541,7 +545,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let kind = ModelKind::from_model_name(&model_name).ok_or("unsupported GigaAM model kind")?;
     let backend = backend.ok_or("missing --backend")?;
     runtime_options.configure(&backend)?;
-    let (device, variant) = runtime_backend(&backend)?;
+    let (mut device, variant) = runtime_backend(&backend)?;
+    let gpu_id = if let Some(raw) = gpu_id {
+        let id: gpu_device_resolver::GpuId = raw.parse().map_err(|e: gpu_device_resolver::ResolveError| e.to_string())?;
+        device = gpu_device_resolver::resolve_burn(backend.parse().map_err(|e: gpu_device_resolver::ResolveError| e.to_string())?, id)
+            .map_err(|e| e.to_string())?.device;
+        Some(id.to_string())
+    } else { None };
     let weights = match (checkpoint, model_dir) {
         (Some(checkpoint), None) => WeightsSource::Explicit { checkpoint, config, tokenizer, raw_tokenizer, e2e_tokenizer },
         (None, Some(dir)) if [config, tokenizer, raw_tokenizer, e2e_tokenizer].iter().all(Option::is_none) => WeightsSource::Directory(dir),
@@ -555,6 +565,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         input_dir: input_dir.ok_or("missing --input-dir")?,
         output_dir,
         backend,
+        gpu_id,
         variant,
         device,
         model: None,

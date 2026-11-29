@@ -31,7 +31,7 @@ pub fn selected_physical_device(name: &str, gpu_id: Option<&str>) -> Result<Devi
     let id = raw_id
         .parse::<gpu_device_resolver::GpuId>()
         .map_err(|error| error.to_string())?;
-    gpu_device_resolver::resolve(backend, id)
+    gpu_device_resolver::resolve_burn(backend, id)
         .map(|resolved| resolved.device)
         .map_err(|error| error.to_string())
 }

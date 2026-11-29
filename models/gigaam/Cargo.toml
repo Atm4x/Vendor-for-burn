@@ -9,11 +9,12 @@ license = "MIT"
 default = ["cuda"]
 cpu = ["burn/cpu"]
 flex = ["burn/flex"]
-cuda = ["burn/cuda"]
-wgpu = ["burn/wgpu"]
+cuda = ["burn/cuda", "gpu-device-resolver/cuda"]
+wgpu = ["burn/wgpu", "gpu-device-resolver/wgpu"]
 model-download = ["dep:ureq"]
 
 [dependencies]
+gpu-device-resolver = { path = "../../crates/gpu-device-resolver", default-features = false, features = ["burn-adapter"] }
 native-worker-ipc = { path = "../../crates/native-worker-ipc" }
 burn = { version = "=0.22.1", default-features = false, features = ["std"] }
 burn-store = { version = "=0.22.1", default-features = false, features = ["std", "pytorch"] }

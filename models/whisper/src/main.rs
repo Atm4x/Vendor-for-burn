@@ -34,6 +34,7 @@ struct Worker {
     input_dir: PathBuf,
     device: Device,
     backend: String,
+    gpu_id: Option<String>,
     model: Option<Transcriber>,
     ready: bool,
 }
@@ -50,7 +51,7 @@ impl Worker {
                     (true, false) => "loaded",
                     _ => "started",
                 };
-                Ok(json!({"phase":phase,"backend":self.backend,"model_id":self.model_id}))
+                Ok(json!({"phase":phase,"backend":self.backend,"gpu_id":self.gpu_id,"model_id":self.model_id}))
             }
             "load" => {
                 ensure!(self.model.is_none(), "model is already loaded");
@@ -138,6 +139,7 @@ fn main() -> Result<()> {
             "duplicate launch option"
         );
     }
+    let gpu_id = options.remove("--gpu-id");
     let mut take = |flag: &str| {
         options
             .remove(flag)
@@ -149,11 +151,17 @@ fn main() -> Result<()> {
     runtime_options
         .configure(&backend)
         .map_err(anyhow::Error::msg)?;
-    let device = match backend.as_str() {
-        "cpu" => Device::flex(),
-        "cuda" => Device::cuda(0),
-        "wgpu" => Device::wgpu(Default::default()),
-        _ => bail!("unsupported backend {backend}"),
+    let (device, gpu_id) = if let Some(raw) = gpu_id {
+        let id: gpu_device_resolver::GpuId = raw.parse()?;
+        let resolved = gpu_device_resolver::resolve_burn(backend.parse()?, id)?;
+        (resolved.device, Some(id.to_string()))
+    } else {
+        (match backend.as_str() {
+            "cpu" => Device::flex(),
+            "cuda" => Device::cuda(0),
+            "wgpu" => Device::wgpu(Default::default()),
+            _ => bail!("unsupported backend {backend}"),
+        }, None)
     };
     let mut worker = Worker {
         model_id,
@@ -166,6 +174,7 @@ fn main() -> Result<()> {
         input_dir: absolute_path(Path::new(&take("--input-dir")?), true)
             .map_err(anyhow::Error::msg)?,
         backend,
+        gpu_id,
         device,
         model: None,
         ready: false,

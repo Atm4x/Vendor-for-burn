@@ -86,6 +86,7 @@ struct Infer {
 struct Worker {
     execution: Backend,
     backend: String,
+    gpu_id: Option<String>,
     model_id: String,
     dit: PathBuf,
     vocos: PathBuf,
@@ -182,7 +183,7 @@ impl Worker {
             }
             "status" => Ok(
                 json!({"phase": if self.ready {"ready"} else if self.runtime.is_some() {"loaded"} else {"started"},
-                "model_id":self.model_id,"backend":self.backend}),
+                "model_id":self.model_id,"backend":self.backend,"gpu_id":self.gpu_id}),
             ),
             "infer" => {
                 let runtime = self
@@ -287,6 +288,7 @@ fn run() -> Result<(), String> {
             return Err(format!("duplicate option {flag}"));
         }
     }
+    let gpu_id = options.remove("--gpu-id").map(|raw| raw.parse::<gpu_device_resolver::GpuId>().map_err(|e| e.to_string())).transpose()?;
     let mut take = |name: &str| {
         options
             .remove(name)
@@ -301,12 +303,14 @@ fn run() -> Result<(), String> {
     };
     runtime_options.configure(if backend == "trt" { "cuda" } else { &backend })?;
     let execution = match backend.as_str() {
-        "cuda" => Backend::CubeCl(Device::cuda(0)),
-        "wgpu" => Backend::CubeCl(Device::wgpu(Default::default())),
+        "cuda" | "wgpu" => Backend::CubeCl(if let Some(id) = gpu_id {
+            gpu_device_resolver::resolve_burn(backend.parse::<gpu_device_resolver::Backend>().map_err(|e| e.to_string())?, id).map_err(|e| e.to_string())?.device
+        } else if backend == "cuda" { Device::cuda(0) } else { Device::wgpu(Default::default()) }),
         #[cfg(feature = "tensorrt-api")]
         "trt" => Backend::Trt(trt::Libraries {
             tensorrt: absolute_path(Path::new(&take("--trt-dll")?), false)?,
             cuda: absolute_path(Path::new(&take("--cuda-runtime-dll")?), false)?,
+            ordinal: gpu_id.map(gpu_device_resolver::resolve_cuda_ordinal).transpose().map_err(|e| e.to_string())?.map_or(0, |gpu| gpu.device),
         }),
         #[cfg(not(feature = "tensorrt-api"))]
         "trt" => return Err("this executable was built without worker-trt".into()),
@@ -315,6 +319,7 @@ fn run() -> Result<(), String> {
     let mut worker = Worker {
         execution,
         backend,
+        gpu_id: gpu_id.map(|id| id.to_string()),
         model_id,
         speed,
         dit: absolute_path(Path::new(&take("--dit-weights")?), false)?,
@@ -325,24 +330,6 @@ fn run() -> Result<(), String> {
         runtime: None,
         ready: false,
     };
-    if let Some(id) = options.remove("--gpu-id") {
-        let error = |error: gpu_device_resolver::ResolveError| error.to_string();
-        let device =
-            match &mut worker.execution {
-                Backend::CubeCl(device) => device,
-                #[cfg(feature = "tensorrt-api")]
-                Backend::Trt(_) => return Err(
-                    "F5 TensorRT uses the default CUDA device; --gpu-id applies to CUDA and WGPU"
-                        .into(),
-                ),
-            };
-        *device = gpu_device_resolver::resolve(
-            worker.backend.parse().map_err(error)?,
-            id.parse().map_err(error)?,
-        )
-        .map_err(error)?
-        .device;
-    }
     if let Some(flag) = options.keys().next() {
         return Err(format!("unknown option {flag}"));
     }

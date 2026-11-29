@@ -52,6 +52,11 @@ $models = foreach ($model in $plan.models) {
         artifact_arguments = @($model.downloads.argument)
     }
 }
+$backendArguments = @{}
+if ($Family -ne 'semantic') {
+    $backendArguments.cuda = @{ required = @(); optional = @('--gpu-id') }
+    $backendArguments.wgpu = @{ required = @(); optional = @('--gpu-id') }
+}
 [ordered]@{
     schema_version = 1
     package_id = $Family
@@ -61,6 +66,7 @@ $models = foreach ($model in $plan.models) {
     arch = 'x86_64'
     worker_protocol = 1
     execution_variants = $variants
+    backend_arguments = $backendArguments
     native_runtime = Get-NativeWorkerRuntimeArguments @('cuda', 'wgpu')
     executable = @{
         path = "$binary.exe"

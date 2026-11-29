@@ -63,6 +63,10 @@ $models = foreach ($name in @('v3_ctc', 'v3_rnnt', 'v3_e2e_ctc', 'v3_e2e_rnnt', 
     worker_protocol = 1
     gigaam_contract_version = 1
     execution_variants = @('burn_flex_cpu_fp32', 'burn_cubecl_cuda_fp32', 'burn_cubecl_wgpu_fp32')
+    backend_arguments = @{
+        cuda = @{ required = @(); optional = @('--gpu-id') }
+        wgpu = @{ required = @(); optional = @('--gpu-id') }
+    }
     native_runtime = Get-NativeWorkerRuntimeArguments @('cuda', 'wgpu')
     executable = @{
         path = 'gigaam-rs.exe'

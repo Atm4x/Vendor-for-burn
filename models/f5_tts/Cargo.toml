@@ -16,10 +16,10 @@ cubecl-cpu = ["dep:burn", "burn/cpu"]
 cubecl-cuda = ["dep:burn", "burn/cuda"]
 cubecl-cuda-fp16 = ["cubecl-cuda", "burn/autotune", "burn/fusion"]
 cubecl-wgpu = ["dep:burn", "burn/wgpu"]
-tensorrt-api = ["dep:trtx", "dep:libloading"]
+tensorrt-api = ["dep:trtx", "dep:libloading", "gpu-device-resolver?/trt"]
 tensorrt-mock = ["tensorrt-api", "trtx/mock"]
 worker = ["cubecl-cuda-fp16", "cubecl-wgpu", "dep:native-worker-ipc", "dep:hound", "dep:serde", "dep:gpu-device-resolver"]
-worker-trt = ["worker", "tensorrt-api"]
+worker-trt = ["worker", "tensorrt-api", "gpu-device-resolver/trt"]
 
 [[bin]]
 name = "f5-tts-worker"

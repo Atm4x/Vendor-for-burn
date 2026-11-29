@@ -29,6 +29,7 @@ pub struct TrtModelFiles {
     pub tensorrt_rtx: PathBuf,
     pub vocabulary_size: usize,
     pub workspace_bytes: usize,
+    pub device_ordinal: usize,
 }
 
 impl TrtModelFiles {
@@ -119,6 +120,7 @@ impl TrtDirectFactory {
     }
 
     fn compile(&self, shape: SessionShape) -> Result<TrtCompiledImages> {
+        CudaRuntimeIo::select_device(&self.files.cuda_runtime, self.files.device_ordinal)?;
         CudaRuntimeIo::load_tensorrt_rtx(&self.files.tensorrt_rtx)?;
         let logger = trtx::Logger::stderr()
             .map_err(|e| F5Error::ModelExecution(format!("TensorRT-RTX logger: {e}")))?;
@@ -193,6 +195,7 @@ impl TrtKernelFactory for TrtDirectFactory {
             images,
             self.files.cuda_runtime.clone(),
             self.files.tensorrt_rtx.clone(),
+            self.files.device_ordinal,
         )?))
     }
 }
@@ -244,6 +247,7 @@ impl TrtCompiledKernel {
         images: TrtCompiledImages,
         cuda_runtime: PathBuf,
         tensorrt_rtx: PathBuf,
+        device_ordinal: usize,
     ) -> Result<Self> {
         let shape = images.shape;
         let (sender, receiver) = mpsc::channel();
@@ -255,6 +259,7 @@ impl TrtCompiledKernel {
             ))
             .spawn(move || {
                 let started = (|| -> Result<()> {
+                    CudaRuntimeIo::select_device(&cuda_runtime, device_ordinal)?;
                     let logger = trtx::Logger::stderr().map_err(|error| {
                         F5Error::ModelExecution(format!("TensorRT-RTX logger: {error}"))
                     })?;
@@ -501,6 +506,7 @@ mod tests {
             tensorrt_rtx: "tensorrt_rtx.dll".into(),
             vocabulary_size: 2545,
             workspace_bytes: 1 << 30,
+            device_ordinal: 0,
         })
         .unwrap();
         let s = factory.shape(92, 230).unwrap();

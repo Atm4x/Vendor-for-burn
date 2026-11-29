@@ -6,6 +6,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+gpu-device-resolver = { path = "../../crates/gpu-device-resolver", default-features = false, features = ["cuda", "wgpu"] }
 anyhow = "1"
 burn = { version = "=0.22.1", default-features = false, features = ["std", "flex", "cuda", "wgpu"] }
 burn-store = { version = "=0.22.1", default-features = false, features = ["std"] }

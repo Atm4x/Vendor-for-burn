@@ -8,12 +8,12 @@ publish = false
 default = []
 cuda-driver = ["dep:cudarc"]
 tensorrt-mock = ["dep:trtx", "dep:trtx-sys", "trtx/mock"]
-tensorrt-api = ["dep:trtx", "dep:trtx-sys"]
+tensorrt-api = ["dep:trtx", "dep:trtx-sys", "gpu-device-resolver?/trt"]
 cubecl-backend = ["dep:cubecl"]
 cubecl-cpu = ["cubecl-backend", "cubecl/cpu"]
 cubecl-cuda = ["cubecl-backend", "cubecl/cuda"]
-worker = ["cubecl-cuda", "cubecl/wgpu", "dep:native-worker-ipc"]
-worker-trt = ["worker", "tensorrt-api", "cuda-driver"]
+worker = ["cubecl-cuda", "cubecl/wgpu", "dep:native-worker-ipc", "dep:gpu-device-resolver", "gpu-device-resolver/cubecl-cuda", "gpu-device-resolver/cubecl-wgpu"]
+worker-trt = ["worker", "tensorrt-api", "cuda-driver", "gpu-device-resolver/trt"]
 
 [[bin]]
 name = "fish-speech-worker"
@@ -21,6 +21,7 @@ path = "src/bin/fish-speech-worker.rs"
 required-features = ["worker"]
 
 [dependencies]
+gpu-device-resolver = { path = "../../crates/gpu-device-resolver", default-features = false, optional = true }
 cubecl = { version = "=0.11.3", optional = true, default-features = false, features = ["std"] }
 fish-speech-core-prototype = { path = "core" }
 bytemuck = "1.25"
