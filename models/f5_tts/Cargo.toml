@@ -38,3 +38,7 @@ hound = { version = "3.5", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 
 [workspace]
+
+[patch.crates-io]
+cubecl-cuda = { path = "../../vendor/cubecl-cuda-0.11.3" }
+cubecl-wgpu = { path = "../../vendor/cubecl-wgpu-0.11.3" }

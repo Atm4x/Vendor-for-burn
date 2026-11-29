@@ -216,7 +216,18 @@ fn info(name: String, physical: &PhysicalDevice) -> DiscoveredGpu {
 fn matches_gpu(id: GpuId, physical: &PhysicalDevice) -> bool {
     match id {
         GpuId::Pci(expected) => gpu_pci(physical) == Some(expected),
-        GpuId::WindowsLuid(expected) => physical.luid == Some(expected),
+        GpuId::WindowsLuid(expected) => {
+            if let Some(luid) = physical.luid {
+                return luid == expected;
+            }
+            #[cfg(windows)]
+            {
+                return windows_pci::pci_from_luid(expected)
+                    .is_some_and(|pci| physical.pci_address == Some(pci));
+            }
+            #[cfg(not(windows))]
+            false
+        }
     }
 }
 

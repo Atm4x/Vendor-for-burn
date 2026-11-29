@@ -1619,9 +1619,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl"
-version = "0.11.4"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d44bb3fb8559ef4e7e107df09df37b7f5a5a7d45ab063148a0d25c1cdd13990"
+checksum = "af3559a85ecded3ee93763b575d27337c7a0e8e4e5d88ac606ae202175052e3f"
 dependencies = [
  "cubecl-core",
  "cubecl-cpu",
@@ -1740,9 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cuda"
-version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d55b98f35f8e9fe6ec8a9b870100fb841a995b866ea3ca1a750d05c96fafc06"
+version = "0.11.3"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -2080,9 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-wgpu"
-version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413caaf7eaf52cb5922f1e9e766fea404fd1dd549d10f3500e22b61c70b63a10"
+version = "0.11.3"
 dependencies = [
  "bytemuck",
  "cfg-if",

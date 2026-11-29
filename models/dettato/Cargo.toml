@@ -32,5 +32,9 @@ gpu-device-resolver = { path = "../../crates/gpu-device-resolver", default-featu
 
 [workspace]
 
+[patch.crates-io]
+cubecl-cuda = { path = "../../vendor/cubecl-cuda-0.11.3" }
+cubecl-wgpu = { path = "../../vendor/cubecl-wgpu-0.11.3" }
+
 [profile.test]
 debug = 0

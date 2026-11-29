@@ -408,27 +408,25 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpu_device_resolver::{Backend as GpuBackend, GpuId, PciAddress, WgpuApi, resolve_cubecl};
 
     #[test]
     #[ignore = "requires a physical Vulkan adapter on the test host"]
     fn resolves_exact_vulkan_pci() {
         let pci: PciAddress = env::var("FISH_TEST_VULKAN_PCI").unwrap().parse().unwrap();
-        let device = vulkan_device(pci).unwrap();
-        let client = device.client();
-        assert_eq!(
-            client
-                .properties()
-                .identity
-                .physical
-                .as_ref()
-                .unwrap()
-                .pci_address,
-            Some(pci)
-        );
+        let selected = resolve_cubecl(GpuBackend::Wgpu, GpuId::Pci(pci), WgpuApi::Vulkan).unwrap();
+        assert_eq!(selected.info.pci_address, Some(pci));
+        let client = selected.device.client();
+        let physical = client.properties().identity.physical.as_ref().unwrap();
+        if let Some(luid) = selected.info.windows_luid {
+            assert_eq!(physical.luid.map(|luid| luid.bytes()), Some(luid));
+        } else {
+            assert_eq!(physical.pci_address.unwrap().to_string(), pci.to_string());
+        }
         let absent = PciAddress {
             domain: 0xffff,
             ..pci
         };
-        assert!(vulkan_device(absent).is_err());
+        assert!(resolve_cubecl(GpuBackend::Wgpu, GpuId::Pci(absent), WgpuApi::Vulkan).is_err());
     }
 }

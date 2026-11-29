@@ -16,7 +16,7 @@ let device = selected.device;
 
 `enumerate_burn(Backend::Wgpu)` returns names and available PCI/LUID identifiers. The worker chooses the backend, not the caller of the physical device selector. All adapters use the same strict physical-identity matching policy, requiring **exactly one match**. No fallback to GPU 0, no matching on model name, no assumed equivalence of CUDA and WGPU indices.
 
-On Windows, some WGPU DX12 adapters expose only a LUID. The SDK asks the OS via `D3DKMTOpenAdapterFromLuid` and `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERADDRESS)` for its PCI bus/device/function. That query does not report the PCI domain, so the Windows mapping uses domain 0. When an identifier is not discoverable, the request **fails closed**. Windows LUID changes after reboot, and a PCI address can change with PCI topology; neither is a permanent serial number.
+On Windows, some WGPU DX12 adapters expose only a LUID, and a Vulkan adapter can expose only its PCI address. The SDK queries the OS via `D3DKMTOpenAdapterFromLuid` and `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERADDRESS)` to relate the two identities. That query does not report the PCI domain, so the Windows mapping uses domain 0. If the required identifier cannot be established, the request **fails closed**. A Windows LUID changes after reboot, and a PCI address can change with PCI topology.
 
 If a backend exposes multiple entries for the same physical card, the resolver refuses the ambiguous selection. For machines with virtualized GPUs or driver limitations that hide the physical identity, no attempt is made to guess by GPU brand or memory size.
 
