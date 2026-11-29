@@ -1,5 +1,11 @@
 # Fish Speech offline dependencies
 
+## Windows worker 1.0.1
+
+On WGPU, pass `--gpu-id pci:0000:01:00.0` with the chosen card's address. The worker uses Vulkan and matches the address on the Vulkan adapter itself. A missing or ambiguous match fails startup. CUDA and TensorRT keep `--gpu-index`, which refers to a CUDA ordinal. The Windows manifest advertises `--gpu-id` for WGPU.
+
+The ignored test `resolves_exact_vulkan_pci` takes `FISH_TEST_VULKAN_PCI` and verifies that the selected CubeCL device reports the same PCI address. It also checks rejection of an absent address.
+
 Run these commands from the repository root on Linux. Cargo uses the shared `vendor/` directory via `.cargo/config.toml` and resolves the exact versions in `models/fish-speech/Cargo.lock`.
 
 ```sh

@@ -61,6 +61,12 @@ Copy-Item -LiteralPath (Join-Path $trtxSource 'LICENSE-APACHE-2.0') -Destination
 if ($Family -eq 'fish-speech-1.5') {
     Copy-Item -LiteralPath (Join-Path $trtxSource 'PATCH.md') -Destination (Join-Path $package 'TRTX-PATCH.md')
 }
+$backendArguments = @{
+    trt = @{ required = $definition.trt_required; optional = $definition.trt_optional }
+}
+if ($Family -eq 'fish-speech-1.5') {
+    $backendArguments.wgpu = @{ required = @(); optional = @('--gpu-id') }
+}
 [ordered]@{
     schema_version = 1
     package_id = $Family
@@ -71,9 +77,7 @@ if ($Family -eq 'fish-speech-1.5') {
     worker_protocol = 1
     tts_contract_version = 1
     backends = @('cuda', 'wgpu', 'trt')
-    backend_arguments = @{
-        trt = @{ required = $definition.trt_required; optional = $definition.trt_optional }
-    }
+    backend_arguments = $backendArguments
     native_runtime = Get-NativeWorkerRuntimeArguments @('cuda', 'wgpu', 'trt')
     executable = @{
         path = "$($definition.binary).exe"

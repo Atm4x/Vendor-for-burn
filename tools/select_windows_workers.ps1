@@ -23,8 +23,7 @@ if ($All) {
     }
     $paths = @(git -C $root diff --no-renames --name-only $Before $Revision -- models/)
     $selected = @($workers | Where-Object {
-        $prefix = $_.directory + '/'
-        $paths.Where({ $_.StartsWith($prefix, [StringComparison]::Ordinal) }, 'First').Count
+        $paths -ccontains ($_.directory + '/worker-version.txt')
     })
 }
 

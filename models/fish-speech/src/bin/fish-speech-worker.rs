@@ -1,3 +1,8 @@
+use cubecl::{
+    Device,
+    ir::PciAddress,
+    wgpu::{WgpuBackend, WgpuDevice, WgpuDeviceKind},
+};
 use fish_speech_core::{
     cpu_weighted_ar::SelectionMode,
     synthesis::{AcousticDecoder, SemanticGenerator, SynthesisRequest, SynthesisSample},
@@ -75,6 +80,7 @@ struct Infer {
 struct Worker {
     backend: Backend,
     gpu_index: usize,
+    gpu_pci: Option<PciAddress>,
     seed: u64,
     paths: ModelPaths,
     semantic_weights: Option<PathBuf>,
@@ -85,18 +91,45 @@ struct Worker {
     ready: bool,
 }
 
+fn vulkan_device(pci: PciAddress) -> Result<Device, String> {
+    let mut selected = None;
+    for kind in [
+        WgpuDeviceKind::DiscreteGpu(0),
+        WgpuDeviceKind::IntegratedGpu(0),
+        WgpuDeviceKind::VirtualGpu(0),
+        WgpuDeviceKind::Other(0),
+    ] {
+        let prototype = Device::Wgpu(WgpuDevice::new(kind).on(WgpuBackend::Vulkan));
+        for id in Device::enumerate(prototype.to_id()) {
+            let device = Device::from_id(id);
+            let client = device.client();
+            let actual = client
+                .properties()
+                .identity
+                .physical
+                .as_ref()
+                .and_then(|card| card.pci_address);
+            if actual == Some(pci) && selected.replace(device).is_some() {
+                return Err(format!("Multiple Vulkan devices report PCI address {pci}"));
+            }
+        }
+    }
+    selected.ok_or_else(|| format!("No Vulkan device reports PCI address {pci}"))
+}
+
 impl Worker {
     fn load_backend(&self, weights: LoadedFishArtifacts) -> Result<Runtime, String> {
         let device = match &self.backend {
             Backend::Cuda => {
                 cubecl::Device::cuda(self.gpu_index).map_err(|error| error.to_string())?
             }
-            Backend::Wgpu => cubecl::Device::Wgpu(
-                cubecl::wgpu::WgpuDevice::new(cubecl::wgpu::WgpuDeviceKind::DiscreteGpu(
-                    self.gpu_index,
-                ))
-                .on(cubecl::wgpu::WgpuBackend::Vulkan),
-            ),
+            Backend::Wgpu => match self.gpu_pci {
+                Some(pci) => vulkan_device(pci)?,
+                None => Device::Wgpu(
+                    WgpuDevice::new(WgpuDeviceKind::DiscreteGpu(self.gpu_index))
+                        .on(WgpuBackend::Vulkan),
+                ),
+            },
             #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
             Backend::Trt(config) => {
                 return Ok(Runtime::Trt(Box::new(config.load(
@@ -147,7 +180,8 @@ impl Worker {
             }
             "status" => Ok(
                 json!({"phase": if self.ready {"ready"} else if self.model.is_some() {"loaded"} else {"started"},
-                "backend":self.backend.name(),"gpu_index":self.gpu_index,"seed":self.seed}),
+                "backend":self.backend.name(),"gpu_index":self.gpu_pci.is_none().then_some(self.gpu_index),
+                "gpu_id":self.gpu_pci.map(|pci|format!("pci:{pci}")),"seed":self.seed}),
             ),
             "infer" => {
                 let model = self
@@ -340,8 +374,22 @@ fn run() -> Result<(), String> {
     let gpu_index = options
         .remove("--gpu-index")
         .map(|value| value.parse::<usize>().map_err(|_| "invalid --gpu-index"))
-        .transpose()?
-        .unwrap_or(0);
+        .transpose()?;
+    let gpu_pci = options
+        .remove("--gpu-id")
+        .map(|value| {
+            if backend_arg != "wgpu" || gpu_index.is_some() {
+                return Err(
+                    "--gpu-id requires --backend wgpu and cannot be combined with --gpu-index",
+                );
+            }
+            value
+                .strip_prefix("pci:")
+                .and_then(|pci| pci.parse::<PciAddress>().ok())
+                .filter(|pci| pci.device <= 31 && pci.function <= 7)
+                .ok_or("expected --gpu-id pci:0000:01:00.0")
+        })
+        .transpose()?;
     let seed = options
         .remove("--seed")
         .map(|value| value.parse::<u64>().map_err(|_| "invalid --seed"))
@@ -368,7 +416,8 @@ fn run() -> Result<(), String> {
     })?;
     let mut worker = Worker {
         backend,
-        gpu_index,
+        gpu_index: gpu_index.unwrap_or_default(),
+        gpu_pci,
         seed,
         paths,
         semantic_weights,
@@ -388,5 +437,33 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a physical Vulkan adapter on the test host"]
+    fn resolves_exact_vulkan_pci() {
+        let pci: PciAddress = env::var("FISH_TEST_VULKAN_PCI").unwrap().parse().unwrap();
+        let device = vulkan_device(pci).unwrap();
+        let client = device.client();
+        assert_eq!(
+            client
+                .properties()
+                .identity
+                .physical
+                .as_ref()
+                .unwrap()
+                .pci_address,
+            Some(pci)
+        );
+        let absent = PciAddress {
+            domain: 0xffff,
+            ..pci
+        };
+        assert!(vulkan_device(absent).is_err());
     }
 }
