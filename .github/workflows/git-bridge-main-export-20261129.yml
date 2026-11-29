@@ -1,0 +1,32 @@
+name: Git bridge main export 20261129
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/git-bridge-export-20261129.trigger'
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Create and verify main bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          git update-ref refs/heads/main "$GITHUB_SHA"
+          git bundle create "$RUNNER_TEMP/main.bundle" refs/heads/main
+          git bundle verify "$RUNNER_TEMP/main.bundle"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: git-bridge-main-bundle
+          path: ${{ runner.temp }}/main.bundle
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
