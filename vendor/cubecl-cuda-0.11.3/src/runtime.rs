@@ -484,6 +484,24 @@ impl Runtime for CudaRuntime {
     }
 }
 
+/// Enumerate driver-visible GPU identities without creating compute contexts.
+pub fn probe_physical_devices()
+-> Result<Vec<(CudaDevice, String, PhysicalDevice)>, cudarc::driver::result::DriverError> {
+    use cudarc::driver::result;
+    // No NVIDIA driver means no CUDA devices, just as in runtime enumeration.
+    if !unsafe { cudarc::driver::sys::is_culib_present() } {
+        return Ok(Vec::new());
+    }
+    result::init()?;
+    let count = result::device::get_count()?;
+    (0..count)
+        .map(|ordinal| {
+            let probe = DeviceProbe::of(result::device::get(ordinal)?);
+            Ok((CudaDevice::new(ordinal as usize), probe.name, probe.physical))
+        })
+        .collect()
+}
+
 /// What the driver says about a device. A refused query leaves its field empty rather than
 /// failing initialization.
 struct DeviceProbe {

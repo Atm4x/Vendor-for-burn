@@ -25,6 +25,25 @@ pub enum BackendName {
 }
 
 impl BackendName {
+    pub(crate) fn select_device(&self, index: usize, gpu_id: Option<&str>) -> Result<(Device, Option<String>)> {
+        if let Some(raw) = gpu_id {
+            #[cfg(any(feature = "cubecl-cuda", feature = "cubecl-wgpu"))]
+            {
+                let backend = match self {
+                    Self::Cuda => gpu_device_resolver::Backend::Cuda,
+                    Self::Wgpu => gpu_device_resolver::Backend::Wgpu,
+                    _ => bail!("gpu_id requires a GPU backend"),
+                };
+                let id: gpu_device_resolver::GpuId = raw.parse()?;
+                let resolved = gpu_device_resolver::resolve_burn(backend, id)?;
+                return Ok((resolved.device, Some(id.to_string())));
+            }
+            #[cfg(not(any(feature = "cubecl-cuda", feature = "cubecl-wgpu")))]
+            { let _ = raw; bail!("physical GPU selection requires a compiled GPU backend") }
+        }
+        Ok((self.device(index)?, None))
+    }
+
     pub(crate) fn device(&self, index: usize) -> Result<Device> {
         match self {
             Self::Cpu => {
@@ -141,7 +160,8 @@ pub enum Request {
         #[serde(alias = "checkpoint")]
         model_dir: PathBuf,
         backend: BackendName,
-        #[serde(default)] device_index: usize,
+        #[serde(default)] device_index: Option<usize>,
+        #[serde(default)] gpu_id: Option<String>,
         #[cfg(feature = "ruaccent")]
         ruaccent_dir: Option<PathBuf>,
         #[cfg(feature = "ruaccent")]
@@ -206,7 +226,8 @@ struct Loaded {
     model: SileroTts,
     model_dir: PathBuf,
     backend: BackendName,
-    device_index: usize,
+    device_index: Option<usize>,
+    gpu_id: Option<String>,
     warmed: bool,
     successful_inferences: u64,
     #[cfg(feature = "ruaccent")]
@@ -226,6 +247,7 @@ impl Worker {
                 "state": if l.warmed { "ready" } else { "loaded" },
                 "backend": l.backend,
                 "device_index": l.device_index,
+                "gpu_id": l.gpu_id,
                 "model_dir": l.model_dir,
                 "model_variant": l.model.variant(),
                 "sample_rates": l.model.sample_rates(),
@@ -240,7 +262,7 @@ impl Worker {
         match request {
             Request::Capabilities { .. } => Ok((capabilities(), false)),
             Request::Load {
-                model_dir, backend, device_index,
+                model_dir, backend, device_index, gpu_id,
                 #[cfg(feature = "ruaccent")]
                 ruaccent_dir,
                 #[cfg(feature = "ruaccent")]
@@ -250,7 +272,9 @@ impl Worker {
                 if self.loaded.is_some() {
                     bail!("A model is already loaded; unload before loading a different model");
                 }
-                let device = backend.device(device_index)?;
+                anyhow::ensure!(gpu_id.is_none() || device_index.is_none(), "gpu_id and device_index are mutually exclusive");
+                let (device, gpu_id) = backend.select_device(device_index.unwrap_or(0), gpu_id.as_deref())?;
+                let device_index = if gpu_id.is_some() { None } else { Some(device_index.unwrap_or(0)) };
                 let canonical = model_dir.canonicalize()
                     .with_context(|| format!("Model directory is inaccessible: {}", model_dir.display()))?;
                 let model = SileroTts::load(&canonical, &device)
@@ -272,7 +296,7 @@ impl Worker {
                     }
                 };
                 self.loaded = Some(Loaded {
-                    model, model_dir: canonical, backend, device_index,
+                    model, model_dir: canonical, backend, device_index, gpu_id,
                     warmed: false, successful_inferences: 0,
                     #[cfg(feature = "ruaccent")]
                     ruaccent,
@@ -493,5 +517,27 @@ mod tests {
     fn cancel_reports_no_runtime_preemption() {
         let responses = exchange("{\"command\":\"cancel\",\"request_id\":\"cancel\",\"target_request_id\":\"infer\"}\n");
         assert_eq!(responses[0]["data"]["supported"], false);
+    }
+}
+
+#[cfg(test)]
+mod physical_device_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_modes_reject_physical_gpu_id() {
+        for backend in [BackendName::Cpu, BackendName::Flex] {
+            assert!(backend.select_device(0, Some("pci:0000:01:00.0")).is_err());
+        }
+    }
+
+    #[test]
+    fn jsonl_rejects_physical_id_with_ordinal() {
+        let request = serde_json::from_value(json!({
+            "command":"load", "request_id":"test", "model_dir":"missing",
+            "backend":"cuda", "device_index":0, "gpu_id":"pci:0000:01:00.0"
+        })).unwrap();
+        let error = Worker::default().execute(request).unwrap_err();
+        assert!(error.to_string().contains("mutually exclusive"));
     }
 }

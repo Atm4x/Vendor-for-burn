@@ -21,7 +21,7 @@ To compile a CUDA-capable binary (requires the GPU/CubeCL LLVM toolchain and a s
 
 ```sh
 cargo build --release --offline --no-default-features --features cuda
-./target/release/beat-this-rs --device cuda --checkpoint final1.ckpt --input music.flac
+./target/release/beat-this-rs --device cuda --gpu-id pci:0000:01:00.0 --checkpoint final1.ckpt --input music.flac
 ```
 
 Other optional backend: `--no-default-features --features cpu` and `--device cpu`. The default build uses Burn's `flex` backend (`--device flex`) and works on the CPU. Features and device selection have to agree.
@@ -44,6 +44,8 @@ The RVC experiments in this repository include specialized NCT↔NTC transport f
 ## Validation and limitations
 
 ### NeuroMita worker and Windows release
+
+A CUDA-enabled build also accepts `--ipc-stdio --backend cuda --gpu-id pci:0000:01:00.0` with the same file arguments. The CUDA path uses the shared resolver; CPU rejects explicit GPU IDs. The existing Windows release package remains CPU/Flex only until GPU inference is validated.
 
 The Windows CPU/Flex package runs as a persistent JSON-lines worker using
 `--ipc-stdio --backend cpu --model-dir <path> --runtime-dir <path> --input-dir <path>`.

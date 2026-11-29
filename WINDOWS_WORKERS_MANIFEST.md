@@ -27,7 +27,7 @@
 | **fish-speech-1.5** · **fish-speech-worker.exe** | **cuda**, **wgpu**, **trt** | **--semantic-config**, **--semantic-tokenizer**, **--semantic-manifest**, **--semantic-weights**, **--firefly-config**, **--firefly-manifest**, **--firefly-weights**, **--input-dir**, **--output-dir**. Опциональны **--gpu-id**, **--gpu-index** (взаимоисключающие) и **--seed**. |
 | **omnivoice** · **omnivoice-worker.exe** | **cpu**, **cuda**, **wgpu** | **--model-id omnivoice**, **--checkpoint**, **--config**, **--tokenizer**, **--codec-checkpoint**, **--codec-config**, **--input-dir**, **--output-dir**. |
 | **whisper** · **whisper-worker.exe** | **cpu**, **cuda**, **wgpu** | **--model-id** с **whisper_large_v3_turbo** или **whisper_large_v3**, **--checkpoint**, **--tokenizer**, **--generation-config**, **--input-dir**. |
-| **semantic** · **semantic-worker.exe** | Qwen3 на **cpu**, **cuda**, **wgpu**. BERT, DistilBERT, RoBERTa и XLM-R на **cpu** через Candle. | **--task embedding** либо **--task reranker**, **--model-id**, **--checkpoint**, **--config**, **--tokenizer**. Опции pooling, префиксов и классификации задаются для конкретной модели. |
+| **semantic** · **semantic-worker.exe** | Qwen3 на **cpu**, **cuda**, **wgpu**. BERT, DistilBERT, RoBERTa и XLM-R на **cpu** через Candle. | **--task embedding** либо **--task reranker**, **--model-id**, **--checkpoint**, **--config**, **--tokenizer**. Для CUDA/WGPU Qwen3 доступен **--gpu-id**. Опции pooling, префиксов и классификации задаются для конкретной модели. |
 
 Пакет **gigaam-v3** также декларирует V4 и multilingual. Точные ID и роли артефактов для выбранной модели берутся из её записи в манифесте пакета. Поддержка произвольного пути к файлу действует для checkpoint с совместимой архитектурой.
 

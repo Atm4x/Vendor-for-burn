@@ -32,7 +32,7 @@ The default crate has no Burn, CubeCL or CUDA dependency. Enable only the featur
 
 `WgpuApi::Vulkan` preserves explicit Vulkan selection in Fish Speech; `Auto` preserves Burn's existing API choice. CUDA ordinals are process-relative and must not be persisted as hardware identifiers. TensorRT binds the ordinal on each context/engine creation thread.
 
-Resolve once at worker startup, before model loading. An omitted `--gpu-id` preserves the previous default; an explicit selector never falls back. CPU rejects GPU selectors. Whisper, GigaAM, OmniVoice, Silero, RVC, Fish Speech and F5 IPC workers support this contract. Existing Dettato integration uses the Burn adapter. Fish Speech's legacy `--gpu-index` cannot be combined with `--gpu-id`.
+Resolve once at worker startup, before model loading. An omitted `--gpu-id` preserves the previous default; an explicit selector never falls back. CPU rejects GPU selectors. Whisper, GigaAM, OmniVoice, Silero, RVC, Fish Speech, F5, Dettato, Semantic (Qwen3) and CUDA-enabled Beat This IPC workers support this contract. GigaAM and Dettato standalone CLIs, RVC conversion and Silero JSONL also accept a physical selector. CPU-only RUAccent and Semantic Candle encoders need no resolver. Fish Speech's legacy `--gpu-index` cannot be combined with `--gpu-id`.
 
 ## RVC
 
@@ -43,7 +43,7 @@ tts-with-rvc-rs.exe list-gpus wgpu
 tts-with-rvc-rs.exe convert --device wgpu --gpu-id pci:0000:01:00.0 ...
 ```
 
-The physical GPU ID is optional for backwards compatibility; when provided it is strictly enforced before loading model weights. The RVC worker `status` reports its requested `gpu_id`. `Device::identity()` is additionally captured by the resolver and the returned `ResolvedGpu.info` describes the selected hardware.
+The physical GPU ID is optional for backwards compatibility; when provided it is strictly enforced before loading model weights. The RVC worker `status` reports its requested `gpu_id`. The returned `ResolvedGpu.info` describes the selected hardware. CUDA uses driver metadata and WGPU uses adapter metadata; enumeration does not create compute clients, CUDA contexts, or WGPU logical devices on unselected cards. The model initializes only its selected compute device.
 
 ## Validation
 

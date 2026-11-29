@@ -2,7 +2,7 @@ use beat_this_rs::{audio, checkpoint::Checkpoint, model::BeatThisModel, postproc
 use burn::tensor::Device;
 use std::{env, fs, path::PathBuf, time::Instant};
 
-#[cfg(feature = "flex")]
+#[cfg(any(feature = "flex", feature = "cuda"))]
 mod worker;
 
 fn main() {
@@ -14,15 +14,16 @@ fn main() {
 
 fn run() -> Result<(), String> {
     if env::args().nth(1).as_deref() == Some("--ipc-stdio") {
-        #[cfg(feature = "flex")]
+        #[cfg(any(feature = "flex", feature = "cuda"))]
         return worker::run(env::args().skip(2));
-        #[cfg(not(feature = "flex"))]
-        return Err("the Beat This! worker requires the flex build".into());
+        #[cfg(not(any(feature = "flex", feature = "cuda")))]
+        return Err("the Beat This! worker requires the flex or cuda build".into());
     }
     let mut checkpoint = None;
     let mut input = None;
     let mut output = None;
     let mut backend = "flex".to_owned();
+    let mut gpu_id = None;
     let mut limit_seconds = None;
     let mut dump_logits = None;
     let mut spect_json = None;
@@ -34,6 +35,7 @@ fn run() -> Result<(), String> {
             "--input" => input = args.next(),
             "--output" => output = args.next(),
             "--device" => backend = args.next().ok_or("missing --device value")?,
+            "--gpu-id" if gpu_id.is_none() => gpu_id = Some(args.next().ok_or("missing --gpu-id value")?),
             "--limit-seconds" => {
                 limit_seconds = Some(
                     args.next()
@@ -47,7 +49,7 @@ fn run() -> Result<(), String> {
             "--save-spect-json" => save_spect_json = args.next(),
             "--help" | "-h" => {
                 println!(
-                    "beat-this-rs — native Beat This! inference\n\nUsage: beat-this-rs --checkpoint MODEL.ckpt --input AUDIO [options]\n\nOptions:\n  --output FILE.beats        TSV timestamps and beat numbers (default: AUDIO.beats)\n  --device flex|cpu|cuda    Burn backend (must be compiled with the matching feature)\n  --limit-seconds SECONDS   Analyze an initial excerpt after resampling\n  --logits-json FILE        Write beat/downbeat logits as JSON\n  --spect-json FILE         Use a [frames][128] log-mel JSON instead of decoding audio\n  --save-spect-json FILE    Dump calculated log-mel features as JSON\n  -h, --help                Show this help\n\nResampler: BEAT_THIS_RESAMPLER=soxr|rubato|auto (default: auto).\nSoXR gives best parity with PyTorch; Rubato fallback may change predictions."
+                    "beat-this-rs — native Beat This! inference\n\nUsage: beat-this-rs --checkpoint MODEL.ckpt --input AUDIO [options]\n\nOptions:\n  --output FILE.beats        TSV timestamps and beat numbers (default: AUDIO.beats)\n  --device flex|cpu|cuda    Burn backend (must be compiled with the matching feature)\n  --gpu-id PCI_OR_LUID      Select a physical CUDA GPU (no fallback)\n  --limit-seconds SECONDS   Analyze an initial excerpt after resampling\n  --logits-json FILE        Write beat/downbeat logits as JSON\n  --spect-json FILE         Use a [frames][128] log-mel JSON instead of decoding audio\n  --save-spect-json FILE    Dump calculated log-mel features as JSON\n  -h, --help                Show this help\n\nResampler: BEAT_THIS_RESAMPLER=soxr|rubato|auto (default: auto).\nSoXR gives best parity with PyTorch; Rubato fallback may change predictions."
                 );
                 return Ok(());
             }
@@ -58,15 +60,7 @@ fn run() -> Result<(), String> {
     let input = input
         .or_else(|| spect_json.clone())
         .ok_or("missing --input or --spect-json")?;
-    let device = match backend.as_str() {
-        #[cfg(feature = "flex")]
-        "flex" => Device::flex(),
-        #[cfg(feature = "cpu")]
-        "cpu" => Device::cpu(),
-        #[cfg(feature = "cuda")]
-        "cuda" => Device::cuda(0),
-        other => return Err(format!("backend '{other}' is not enabled in this build")),
-    };
+    let device = select_device(&backend, gpu_id.as_deref())?.0;
     let begin = Instant::now();
     let checkpoint = Checkpoint::open(&checkpoint)?;
     let model = BeatThisModel::from_checkpoint(&checkpoint, &device)?;
@@ -126,4 +120,45 @@ fn run() -> Result<(), String> {
         path.display()
     );
     Ok(())
+}
+
+fn select_device(backend: &str, gpu_id: Option<&str>) -> Result<(Device, Option<String>), String> {
+    if let Some(raw) = gpu_id {
+        if backend != "cuda" { return Err("--gpu-id requires the cuda backend".into()); }
+        #[cfg(feature = "cuda")]
+        {
+            let id: gpu_device_resolver::GpuId = raw.parse().map_err(|e: gpu_device_resolver::ResolveError| e.to_string())?;
+            let resolved = gpu_device_resolver::resolve_burn(gpu_device_resolver::Backend::Cuda, id).map_err(|e| e.to_string())?;
+            return Ok((resolved.device, Some(id.to_string())));
+        }
+        #[cfg(not(feature = "cuda"))]
+        { let _ = raw; return Err("cuda is not enabled in this build".into()); }
+    }
+    let device = match backend {
+        #[cfg(feature = "flex")]
+        "flex" => Device::flex(),
+        #[cfg(feature = "cpu")]
+        "cpu" => Device::cpu(),
+        #[cfg(feature = "cuda")]
+        "cuda" => Device::cuda(0),
+        other => return Err(format!("backend '{other}' is not enabled in this build")),
+    };
+    Ok((device, None))
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::select_device;
+
+    #[test]
+    fn cpu_rejects_physical_gpu_id() {
+        for backend in ["flex", "cpu"] {
+            assert!(select_device(backend, Some("pci:0000:01:00.0")).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_gpu_id_is_rejected() {
+        assert!(select_device("cuda", Some("not-a-gpu-id")).is_err());
+    }
 }

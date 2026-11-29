@@ -101,6 +101,8 @@ Example: `gigaam-rs transcribe ./weights ./MitaKind.wav --segments-json vad.json
 
 The default inference backend is **Burn CUDA powered by CubeCL** (`cargo build -p gigaam-rs --release`). CUDA is the production backend on systems with supported NVIDIA GPUs; no Flex backend is selected implicitly. For an offline **CubeCL CPU (LLVM JIT)** verification build use `cargo test --offline -p gigaam-rs --no-default-features --features cpu` and `--device cpu`. The pure-Rust Flex fallback is opt-in only: `cargo test --offline -p gigaam-rs --no-default-features --features flex`, then `--device flex`. WGPU is opt-in via `--no-default-features --features wgpu`. Combining `cpu` with `cuda` supports optional CPU parity tests in a CUDA build; `--device cpu` always means CubeCL CPU, never Flex. If `--device` is omitted the CLI selects CUDA when compiled, otherwise CubeCL CPU, then WGPU, then Flex, in that order. The preprocessing, weights, Conformer, LSTM, and decoders use one backend-agnostic Burn tensor implementation; there are no Flex-only model paths. Actual NVIDIA GPU correctness and performance still require a native GPU test. No Luminal integration is required.
 
+The standalone CLI and JSONL service also accept `--gpu-id pci:0000:01:00.0` with `--device cuda` or `--device wgpu`; explicit selection never falls back to another GPU.
+
 ## Verification (Rust 1.100.0, offline CubeCL CPU + opt-in Flex)
 
 - `cargo check --offline -p gigaam-rs --no-default-features --features cpu` — PASS with Tracel LLVM 23.1.0 installed from the offline `linux-x64.tar.xz` bundle.

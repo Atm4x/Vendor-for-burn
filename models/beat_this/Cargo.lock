@@ -436,6 +436,7 @@ dependencies = [
  "audioadapter",
  "audioadapter-buffers",
  "burn",
+ "gpu-device-resolver",
  "libloading 0.9.0",
  "native-worker-ipc",
  "pytorch-reader",
@@ -3010,6 +3011,15 @@ dependencies = [
  "presser",
  "thiserror 2.0.21",
  "windows",
+]
+
+[[package]]
+name = "gpu-device-resolver"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "cubecl",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

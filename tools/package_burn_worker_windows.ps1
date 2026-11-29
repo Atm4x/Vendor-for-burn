@@ -52,10 +52,9 @@ $models = foreach ($model in $plan.models) {
         artifact_arguments = @($model.downloads.argument)
     }
 }
-$backendArguments = @{}
-if ($Family -ne 'semantic') {
-    $backendArguments.cuda = @{ required = @(); optional = @('--gpu-id') }
-    $backendArguments.wgpu = @{ required = @(); optional = @('--gpu-id') }
+$backendArguments = @{
+    cuda = @{ required = @(); optional = @('--gpu-id') }
+    wgpu = @{ required = @(); optional = @('--gpu-id') }
 }
 [ordered]@{
     schema_version = 1

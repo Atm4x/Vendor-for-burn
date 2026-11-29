@@ -862,22 +862,9 @@ async fn request_adapter(
     device: &WgpuDevice,
     backend: wgpu::Backend,
 ) -> Result<(wgpu::Instance, wgpu::Adapter), WgpuInitError> {
-    #[cfg(not(feature = "vulkan-validate"))]
-    let instance_flags = {
-        let debug = ServerLogger::default();
-        // Debug/validation layers cost real per-dispatch CPU time, so only
-        // source-level compilation logging (`full`) opts into them — `basic`
-        // is passive name-only logging and must not change how kernels run.
-        match (debug.profile_level(), debug.compilation_source_activated()) {
-            (Some(ProfileLevel::Full), _) => InstanceFlags::advanced_debugging(),
-            (_, true) => InstanceFlags::debugging(),
-            (_, false) => InstanceFlags::default(),
-        }
-    };
-    #[cfg(feature = "vulkan-validate")]
-    let instance_flags = InstanceFlags::advanced_debugging();
-    log::debug!("{instance_flags:?}");
-    let instance = device_instance(backend, instance_flags);
+    let flags = instance_flags();
+    log::debug!("{flags:?}");
+    let instance = device_instance(backend, flags);
 
     let adapter = match device.kind {
         #[cfg(not(target_family = "wasm"))]
@@ -938,6 +925,51 @@ async fn request_adapter(
     })?;
 
     Ok((instance, adapter))
+}
+
+fn instance_flags() -> InstanceFlags {
+    #[cfg(not(feature = "vulkan-validate"))]
+    let instance_flags = {
+        let debug = ServerLogger::default();
+        // Debug/validation layers cost real per-dispatch CPU time, so only
+        // source-level compilation logging (`full`) opts into them — `basic`
+        // is passive name-only logging and must not change how kernels run.
+        match (debug.profile_level(), debug.compilation_source_activated()) {
+            (Some(ProfileLevel::Full), _) => InstanceFlags::advanced_debugging(),
+            (_, true) => InstanceFlags::debugging(),
+            (_, false) => InstanceFlags::default(),
+        }
+    };
+    #[cfg(feature = "vulkan-validate")]
+    let instance_flags = InstanceFlags::advanced_debugging();
+    instance_flags
+}
+
+/// Enumerate physical adapters using the same instance and index namespace as
+/// runtime selection, without requesting logical devices or compute clients.
+#[cfg(not(target_family = "wasm"))]
+pub fn probe_physical_devices(
+    backend: WgpuBackend,
+) -> Vec<(WgpuDevice, String, cubecl_ir::PhysicalDevice)> {
+    let Some((api, _)) = settle(backend) else {
+        return Vec::new();
+    };
+    let instance = device_instance(api, instance_flags());
+    let adapters = future::block_on(instance.enumerate_adapters(api.into()));
+    let infos: Vec<_> = adapters.iter().map(wgpu::Adapter::get_info).collect();
+    let ids = adapter_device_ids(infos.clone());
+    adapters
+        .iter()
+        .zip(infos)
+        .zip(ids)
+        .filter_map(|((adapter, info), id)| {
+            if id.index_id as usize > WgpuDeviceKind::MAX_INDEX {
+                return None;
+            }
+            let physical = backend::physical_device(adapter, &info)?;
+            Some((WgpuDevice::from_id(id).on(backend), info.name, physical))
+        })
+        .collect()
 }
 
 /// The instance devices on `backend` come up on, created with the first device's `flags`.

@@ -39,7 +39,11 @@ def main():
     parser.add_argument("--runtime-dir", required=True, type=Path)
     parser.add_argument("--model-id", default="beat_this_small1", choices=("beat_this_small1", "beat_this_final1"))
     parser.add_argument("--flac", type=Path)
+    parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--gpu-id", help="Canonical PCI or LUID selector for CUDA")
     options = parser.parse_args()
+    if options.gpu_id and options.backend != "cuda":
+        parser.error("--gpu-id requires --backend cuda")
     exe = options.exe.resolve(strict=True)
     base = [
         str(exe),
@@ -54,8 +58,12 @@ def main():
     if options.model_id != "beat_this_small1":
         base += ["--model-id", options.model_id]
     base.append("--backend")
-    unsupported = subprocess.run(base + ["cuda"], input="", text=True, capture_output=True, timeout=10)
-    assert unsupported.returncode != 0 and not unsupported.stdout, unsupported
+    for backend, invalid_id in (("cpu", "pci:0000:01:00.0"), ("cuda", "invalid")):
+        rejected = subprocess.run(base + [backend, "--gpu-id", invalid_id], input="", text=True, capture_output=True, timeout=10)
+        assert rejected.returncode != 0 and not rejected.stdout, rejected
+    selected = base + [options.backend]
+    if options.gpu_id:
+        selected += ["--gpu-id", options.gpu_id]
     with tempfile.TemporaryDirectory(prefix="beat-this-contract-") as directory:
         root = Path(directory)
         first = root / "first.wav"
@@ -90,7 +98,7 @@ def main():
             for command, payload, _ in schedule
         ]
         run = subprocess.run(
-            base + ["cpu", "--input-dir", str(root)],
+            selected + ["--input-dir", str(root)],
             input="".join(json.dumps(request) + "\n" for request in requests),
             encoding="utf-8",
             capture_output=True,
@@ -102,11 +110,13 @@ def main():
         for request, response, (_, _, expected) in zip(requests, replies, schedule):
             assert response["version"] == 1 and request["id"] == response["id"], response
             assert response["ok"] is expected, (request["command"], response)
-        assert replies[0]["result"]["backends"] == ["cpu"]
+        assert replies[0]["result"]["backends"] == [options.backend]
         assert replies[0]["result"]["beats_contract_version"] == 1
         assert replies[4]["result"]["phase"] == "loaded"
         assert replies[6]["result"]["phase"] == "ready"
-        assert replies[6]["result"]["variant"] == "burn_flex_cpu_fp32"
+        expected_variant = "burn_cubecl_cuda_fp32" if options.backend == "cuda" else "burn_flex_cpu_fp32"
+        assert replies[6]["result"]["variant"] == expected_variant
+        assert replies[6]["result"]["gpu_id"] == (options.gpu_id.lower() if options.gpu_id else None)
         assert replies[12]["result"]["phase"] == "started"
         for reply in replies[9:11]:
             result = reply["result"]

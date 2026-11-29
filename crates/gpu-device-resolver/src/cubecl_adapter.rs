@@ -1,8 +1,5 @@
-use crate::{
-    Backend, DiscoveredGpu, GpuId, PhysicalDevice, ResolveError, ResolvedGpu, info, select,
-};
+use crate::{Backend, DiscoveredGpu, GpuId, PhysicalDevice, ResolveError, ResolvedGpu, info, select};
 use cubecl::Device;
-use cubecl::device::{WgpuBackend, WgpuDevice, WgpuDeviceKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WgpuApi {
@@ -10,66 +7,42 @@ pub enum WgpuApi {
     Vulkan,
 }
 
-fn devices(backend: Backend, api: WgpuApi) -> Result<Vec<Device>, ResolveError> {
-    let seeds = match backend {
-        #[cfg(feature = "cubecl-cuda")]
-        Backend::Cuda => vec![Device::Cuda(cubecl::device::CudaDevice::new(0))],
-        #[cfg(feature = "cubecl-wgpu")]
-        Backend::Wgpu => [
-            WgpuDeviceKind::DiscreteGpu(0),
-            WgpuDeviceKind::IntegratedGpu(0),
-            WgpuDeviceKind::VirtualGpu(0),
-            WgpuDeviceKind::Other(0),
-        ]
-        .into_iter()
-        .map(|kind| {
-            Device::Wgpu(WgpuDevice::new(kind).on(match api {
-                WgpuApi::Auto => WgpuBackend::Auto,
-                WgpuApi::Vulkan => WgpuBackend::Vulkan,
-            }))
-        })
-        .collect(),
-        #[allow(unreachable_patterns)]
-        _ => return Err(ResolveError::BackendNotCompiled(backend)),
-    };
-    let mut devices = Vec::new();
-    for seed in seeds {
-        for id in Device::enumerate(seed.to_id()) {
-            let device = Device::from_id(id);
-            if !devices.contains(&device) {
-                devices.push(device);
-            }
-        }
-    }
-    Ok(devices)
-}
-
 fn candidates(
     backend: Backend,
     api: WgpuApi,
 ) -> Result<Vec<(Device, String, PhysicalDevice)>, ResolveError> {
+    #[cfg(not(feature = "cubecl-wgpu"))]
+    let _ = api;
     std::panic::catch_unwind(|| {
-        let mut result = Vec::new();
-        for device in devices(backend, api)? {
-            let client = device.client();
-            let identity = &client.properties().identity;
-            if let Some(physical) = &identity.physical {
-                result.push((
-                    device,
-                    identity.name.clone(),
-                    PhysicalDevice {
-                        pci_address: physical.pci_address.map(|pci| crate::PciAddress {
-                            domain: pci.domain,
-                            bus: pci.bus,
-                            device: pci.device,
-                            function: pci.function,
-                        }),
-                        luid: physical.luid.map(|luid| luid.bytes()),
-                    },
-                ));
-            }
-        }
-        Ok(result)
+        let entries: Vec<_> = match backend {
+            #[cfg(feature = "cubecl-cuda")]
+            Backend::Cuda => cubecl::cuda::probe_physical_devices()
+                .map_err(|_| ResolveError::EnumerationFailed(backend))?
+                .into_iter()
+                .map(|(device, name, physical)| (Device::Cuda(device), name, physical))
+                .collect(),
+            #[cfg(all(feature = "cubecl-wgpu", not(target_family = "wasm")))]
+            Backend::Wgpu => cubecl::wgpu::probe_physical_devices(match api {
+                WgpuApi::Auto => cubecl::device::WgpuBackend::Auto,
+                WgpuApi::Vulkan => cubecl::device::WgpuBackend::Vulkan,
+            })
+            .into_iter()
+            .map(|(device, name, physical)| (Device::Wgpu(device), name, physical))
+            .collect(),
+            #[allow(unreachable_patterns)]
+            _ => return Err(ResolveError::BackendNotCompiled(backend)),
+        };
+        Ok(entries.into_iter().map(|(device, name, physical)| {
+            (device, name, PhysicalDevice {
+                pci_address: physical.pci_address.map(|pci| crate::PciAddress {
+                    domain: pci.domain,
+                    bus: pci.bus,
+                    device: pci.device,
+                    function: pci.function,
+                }),
+                luid: physical.luid.map(|luid| luid.bytes()),
+            })
+        }).collect())
     })
     .map_err(|_| ResolveError::EnumerationFailed(backend))?
 }

@@ -307,6 +307,8 @@ Example JSONL conversation (one JSON object on each line):
 {"command":"shutdown","request_id":"8"}
 ```
 
+For CUDA/WGPU JSONL `load`, optionally supply `"gpu_id":"pci:0000:01:00.0"` (or a Windows session-local LUID) instead of `device_index`. The two selectors are mutually exclusive; CPU and Flex reject physical GPU IDs. `status` reports the normalized ID and a null ordinal when a physical selector was used. The IPC launch flag `--gpu-id` uses the same resolver.
+
 Every reply contains `request_id`, `ok`, and either `data` or `error`.
 Inline audio is little-endian float32 PCM encoded with Base64; `wav_file`
 produces mono PCM16 WAV. `symbol_durations` input supports an ordered list of

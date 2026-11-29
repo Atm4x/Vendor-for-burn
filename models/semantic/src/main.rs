@@ -41,6 +41,8 @@ struct Rerank {
 struct Worker {
     model_id: String,
     backend: String,
+    device: burn::tensor::Device,
+    gpu_id: Option<String>,
     artifacts: Artifacts,
     query_prefix: String,
     document_prefix: String,
@@ -64,11 +66,11 @@ impl Worker {
                     (true, false) => "loaded",
                     _ => "started",
                 };
-                Ok(json!({"phase":phase,"model_id":self.model_id,"backend":self.backend}))
+                Ok(json!({"phase":phase,"model_id":self.model_id,"backend":self.backend,"gpu_id":self.gpu_id}))
             }
             "load" => {
                 ensure!(self.model.is_none(), "model is already loaded");
-                self.model = Some(self.artifacts.load(self.reranker, &self.backend)?);
+                self.model = Some(self.artifacts.load(self.reranker, &self.backend, &self.device)?);
                 Ok(json!({"loaded":true}))
             }
             "warmup" => {
@@ -196,6 +198,7 @@ fn main() -> Result<()> {
         (None, None) => None,
         (Some(_), Some(_)) => bail!("use one pooling option"),
     };
+    let gpu_id = options.remove("--gpu-id");
     let mut take = |flag: &str| {
         options
             .remove(flag)
@@ -238,9 +241,12 @@ fn main() -> Result<()> {
     runtime_options
         .configure(&backend)
         .map_err(anyhow::Error::msg)?;
+    let (device, gpu_id) = select_device(&backend, gpu_id.as_deref())?;
     let mut worker = Worker {
         model_id,
         backend,
+        device,
+        gpu_id,
         artifacts,
         query_prefix,
         document_prefix,
@@ -250,4 +256,37 @@ fn main() -> Result<()> {
     };
     serve(|cmd, body| worker.command(cmd, body).map_err(|e| format!("{e:#}")))
         .map_err(anyhow::Error::msg)
+}
+
+fn select_device(backend: &str, gpu_id: Option<&str>) -> Result<(burn::tensor::Device, Option<String>)> {
+    use burn::tensor::Device;
+    if let Some(raw) = gpu_id {
+        let id: gpu_device_resolver::GpuId = raw.parse()?;
+        let resolved = gpu_device_resolver::resolve_burn(backend.parse()?, id)?;
+        return Ok((resolved.device, Some(id.to_string())));
+    }
+    let device = match backend {
+        "cpu" => Device::flex(),
+        "cuda" => Device::cuda(0),
+        "wgpu" => Device::wgpu(Default::default()),
+        _ => bail!("unsupported backend {backend}"),
+    };
+    Ok((device, None))
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::select_device;
+
+    #[test]
+    fn explicit_gpu_id_requires_gpu_backend() {
+        assert!(select_device("cpu", Some("pci:0000:01:00.0")).is_err());
+    }
+
+    #[test]
+    fn malformed_gpu_id_does_not_use_default_device() {
+        for backend in ["cuda", "wgpu"] {
+            assert!(select_device(backend, Some("invalid")).is_err());
+        }
+    }
 }

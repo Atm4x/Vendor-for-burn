@@ -1,6 +1,6 @@
 # Semantic worker
 
-The worker runs one selected Hugging Face model per process. Supply absolute paths with **--checkpoint**, **--config** and **--tokenizer**. Pass **--ipc-stdio**, **--task embedding|reranker**, **--model-id** and **--backend cpu|cuda|wgpu**. The model ID is an application identifier. The loader selects the architecture from **model_type** in **config.json**.
+The worker runs one selected Hugging Face model per process. Supply absolute paths with **--checkpoint**, **--config** and **--tokenizer**. Pass **--ipc-stdio**, **--task embedding|reranker**, **--model-id** and **--backend cpu|cuda|wgpu**. For Qwen3 CUDA/WGPU, optionally pass **--gpu-id pci:0000:01:00.0** (or a Windows session-local LUID). Explicit selection must resolve uniquely; CPU does not accept a GPU ID. The status reply includes the requested normalized GPU ID, or null for the backend default. The model ID is an application identifier. The loader selects the architecture from **model_type** in **config.json**.
 
 | Model architecture | Runtime | Embeddings | Reranking |
 | --- | --- | --- | --- |

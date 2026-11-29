@@ -72,6 +72,10 @@ struct Track {
 
 struct Worker {
     selection: Model,
+    device: Device,
+    backend: String,
+    gpu_id: Option<String>,
+    variant: &'static str,
     checkpoint: PathBuf,
     soxr: PathBuf,
     input_dir: Option<PathBuf>,
@@ -88,7 +92,7 @@ impl Worker {
         match name {
             "capabilities" => Ok(json!({
                 "model_id": model_id,
-                "backends": ["cpu"],
+                "backends": [self.backend],
                 "beats_contract_version": VERSION,
                 "beats_capability": {"formats":["wav", "flac"], "max_source_bytes":MAX_SOURCE}
             })),
@@ -99,7 +103,7 @@ impl Worker {
                 }
                 require_file(&self.checkpoint)?;
                 let checkpoint = Checkpoint::open(&self.checkpoint)?;
-                let model = BeatThisModel::from_checkpoint(&checkpoint, &Device::flex())?;
+                let model = BeatThisModel::from_checkpoint(&checkpoint, &self.device)?;
                 if model.transformer_dim != width {
                     return Err(format!("checkpoint architecture does not match {model_id}"));
                 }
@@ -128,8 +132,9 @@ impl Worker {
             "status" => Ok(json!({
                 "phase": if self.warm { "ready" } else if self.model.is_some() { "loaded" } else { "started" },
                 "model_id": model_id,
-                "backend": "cpu",
-                "variant": "burn_flex_cpu_fp32"
+                "backend": self.backend,
+                "gpu_id": self.gpu_id,
+                "variant": self.variant
             })),
             "infer" => self.infer(payload),
             "unload" | "shutdown" => {
@@ -246,6 +251,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut runtime_dir = None;
     let mut input_dir = None;
     let mut backend = None;
+    let mut gpu_id = None;
     let mut runtime_options = RuntimeOptions::default();
     let mut selection = None;
     while let Some(flag) = args.next() {
@@ -268,14 +274,21 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             }
             "--input-dir" if input_dir.is_none() => input_dir = Some(absolute_directory(value)?),
             "--backend" if backend.is_none() => backend = Some(value),
+            "--gpu-id" if gpu_id.is_none() => gpu_id = Some(value),
             "--model-id" if selection.is_none() => selection = Some(Model::parse(&value)?),
             _ => return Err("unknown or duplicate worker launch argument".into()),
         }
     }
-    if backend.as_deref() != Some("cpu") {
-        return Err("the worker supports the cpu backend with the Burn Flex variant".into());
-    }
-    runtime_options.configure("cpu")?;
+    let backend = backend.ok_or("missing --backend")?;
+    let (device_backend, variant) = match backend.as_str() {
+        #[cfg(feature = "flex")]
+        "cpu" => ("flex", "burn_flex_cpu_fp32"),
+        #[cfg(feature = "cuda")]
+        "cuda" => ("cuda", "burn_cubecl_cuda_fp32"),
+        _ => return Err("backend is not enabled in this worker build".into()),
+    };
+    runtime_options.configure(&backend)?;
+    let (device, gpu_id) = super::select_device(device_backend, gpu_id.as_deref())?;
     #[cfg(target_os = "windows")]
     let soxr_name = "soxr.dll";
     #[cfg(target_os = "macos")]
@@ -291,6 +304,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     };
     let mut worker = Worker {
         selection,
+        device,
+        backend,
+        gpu_id,
+        variant,
         checkpoint,
         soxr: runtime_dir
             .ok_or("missing --runtime-dir")?

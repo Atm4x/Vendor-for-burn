@@ -151,7 +151,15 @@ fn main() -> Result<()> {
         .find(|x| x[0] == "--device")
         .map(|x| x[1].as_str())
         .unwrap_or(DEFAULT_DEVICE);
-    let device = match selected {
+    let mut gpu_ids = args.iter().enumerate().filter(|(_, arg)| *arg == "--gpu-id");
+    let gpu_id = gpu_ids.next().map(|(index, _)| args.get(index + 1).context("missing --gpu-id value")).transpose()?;
+    anyhow::ensure!(gpu_ids.next().is_none(), "duplicate --gpu-id");
+    let device = if let Some(raw) = gpu_id {
+        #[cfg(any(feature = "cuda", feature = "wgpu"))]
+        { gpu_device_resolver::resolve_burn(selected.parse()?, raw.parse()?)?.device }
+        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
+        { let _ = raw; bail!("physical GPU selection requires a compiled GPU backend") }
+    } else { match selected {
         "cpu" => {
             #[cfg(feature = "cpu")]
             {
@@ -195,7 +203,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!("unknown backend: {selected}"),
-    };
+    }};
     let mut model_cache = CacheOptions::default();
     if let Some(index) = args.iter().position(|arg| arg == "--model-cache") {
         model_cache.directory = args

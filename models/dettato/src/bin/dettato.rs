@@ -8,13 +8,14 @@ const USAGE: &str = "Usage: dettato --transcriber <config> <weights> --evidence 
     Supported audio formats depend on the enabled Symphonia codecs.\n\
     --output-dir writes one MIDI file per detected track.\n\
     By default, tracks for the same identified instrument are merged.\n\
-    Backends: auto, cuda[:index], wgpu[:discrete-index], cpu, flex.\n";
+    Backends: auto, cuda[:index], wgpu[:discrete-index], cpu, flex. Use --gpu-id PCI_OR_LUID with plain cuda or wgpu.\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ComputeDevice {
     Auto,
     Cuda(usize),
     Wgpu(Option<usize>),
+    Physical(gpu_device_resolver::Backend, gpu_device_resolver::GpuId),
     Cpu,
     Flex,
 }
@@ -44,6 +45,8 @@ impl ComputeDevice {
     fn open(self) -> Result<Device, String> {
         match self {
             Self::Auto => Ok(Device::default()),
+            Self::Physical(backend, id) => gpu_device_resolver::resolve_burn(backend, id)
+                .map(|gpu| gpu.device).map_err(|error| error.to_string()),
             Self::Cuda(index) => {
                 #[cfg(feature = "cuda")]
                 { Ok(Device::cuda(index)) }
@@ -100,6 +103,8 @@ fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<Option<Args
     let mut resample_low_rate_drums = false;
     let mut cache_mib = 256usize;
     let mut device = ComputeDevice::Auto;
+    let mut device_name = None;
+    let mut gpu_id = None;
     let mut args = arguments.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -140,6 +145,10 @@ fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<Option<Args
             "--device" | "--backend" => {
                 let raw = args.next().ok_or("--device requires a backend")?;
                 device = ComputeDevice::parse(&raw)?;
+                if device_name.replace(raw).is_some() { return Err("duplicate --device/--backend".into()); }
+            }
+            "--gpu-id" if gpu_id.is_none() => {
+                gpu_id = Some(args.next().ok_or("missing --gpu-id value")?.parse::<gpu_device_resolver::GpuId>().map_err(|e| e.to_string())?);
             }
             "--cache-mib" => {
                 cache_mib = args.next().ok_or("--cache-mib requires a nonnegative integer")?
@@ -147,6 +156,11 @@ fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<Option<Args
             },
             _ => return Err(format!("unknown argument: {arg}")),
         }
+    }
+    if let Some(id) = gpu_id {
+        let backend = device_name.as_deref().ok_or("--gpu-id requires explicit cuda or wgpu")?
+            .parse::<gpu_device_resolver::Backend>().map_err(|_| "--gpu-id requires plain cuda or wgpu, not an ordinal")?;
+        device = ComputeDevice::Physical(backend, id);
     }
     let models = DettatoModelPaths {
         transcriber: transcriber.ok_or("missing --transcriber config and weights")?,
@@ -308,6 +322,16 @@ mod tests {
             assert!(parse_with_models(&args).is_err(), "unexpectedly accepted {bad}");
         }
         assert!(parse_with_models(&["-i", "song.wav", "--device"]).is_err());
+    }
+
+    #[test]
+    fn physical_gpu_is_exclusive_with_ordinals_and_cpu() {
+        let id = "pci:0000:01:00.0";
+        let args = parse_with_models(&["-i", "song.wav", "--device", "cuda", "--gpu-id", id]).unwrap().unwrap();
+        assert_eq!(args.device, ComputeDevice::Physical(gpu_device_resolver::Backend::Cuda, id.parse().unwrap()));
+        for backend in ["cuda:0", "wgpu:1", "cpu", "flex", "auto"] {
+            assert!(parse_with_models(&["-i", "song.wav", "--device", backend, "--gpu-id", id]).is_err());
+        }
     }
 
     #[test]

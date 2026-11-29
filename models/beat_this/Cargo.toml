@@ -9,10 +9,11 @@ description = "Native Rust inference for the Beat This! neural beat/downbeat tra
 [features]
 default = ["flex"]
 flex = ["burn/flex"]
-cuda = ["burn/cuda"]
+cuda = ["burn/cuda", "gpu-device-resolver/cuda"]
 cpu = ["burn/cpu"]
 
 [dependencies]
+gpu-device-resolver = { path = "../../crates/gpu-device-resolver", optional = true }
 native-worker-ipc = { path = "../../crates/native-worker-ipc" }
 burn = { version = "=0.22.1", default-features = false, features = ["std", "cubecl"] }
 pytorch-reader = "=0.22.1"

@@ -62,7 +62,7 @@ pub struct Artifacts {
 }
 
 impl Artifacts {
-    pub fn load(&self, reranker: bool, backend: &str) -> Result<Model> {
+    pub fn load(&self, reranker: bool, backend: &str, device: &Device) -> Result<Model> {
         let config: Value = serde_json::from_slice(&std::fs::read(&self.config)?)?;
         let model_type = config["model_type"]
             .as_str()
@@ -83,12 +83,6 @@ impl Artifacts {
                     .unwrap_or(DEFAULT_INSTRUCTION)
                     .to_owned()
             });
-            let device = match backend {
-                "cpu" => Device::flex(),
-                "cuda" => Device::cuda(0),
-                "wgpu" => Device::wgpu(Default::default()),
-                _ => unreachable!(),
-            };
             let max_tokens = self
                 .max_tokens
                 .min(config["max_position_embeddings"].as_u64().unwrap_or(32_768) as usize);
@@ -96,7 +90,7 @@ impl Artifacts {
                 &self.checkpoint,
                 config,
                 tokenizer,
-                &device,
+                device,
                 instruction,
                 max_tokens,
             )?)));
