@@ -131,18 +131,7 @@ impl RotaryPositions {
                 "RoPE requires nonempty sequence and even head dimension",
             ));
         }
-        let mut cosine = Vec::with_capacity(sequence * head_dim);
-        let mut sine = Vec::with_capacity(sequence * head_dim);
-        let half = head_dim / 2;
-        for pos in 0..sequence {
-            for i in 0..head_dim {
-                let frequency =
-                    (-(10_000.0_f32.ln()) * (i % half) as f32 * 2.0 / head_dim as f32).exp();
-                let angle = pos as f32 * frequency;
-                cosine.push(angle.cos());
-                sine.push(angle.sin());
-            }
-        }
+        let (cosine, sine) = crate::rotary::adjacent_pair_coefficients(sequence, head_dim);
         Ok(Self {
             cos: Tensor::from_data(TensorData::new(cosine, [1, 1, sequence, head_dim]), device),
             sin: Tensor::from_data(TensorData::new(sine, [1, 1, sequence, head_dim]), device),
@@ -171,11 +160,13 @@ impl RotaryPositions {
             ));
         }
         let half = dim / 2;
-        let first = x.clone().slice([0..batch, 0..heads, 0..sequence, 0..half]);
-        let second = x
+        let pairs = x.clone().reshape([batch, heads, sequence, half, 2]);
+        let first = pairs
             .clone()
-            .slice([0..batch, 0..heads, 0..sequence, half..dim]);
-        let rotated = Tensor::cat(vec![second.neg(), first], 3);
+            .slice([0..batch, 0..heads, 0..sequence, 0..half, 0..1]);
+        let second = pairs.slice([0..batch, 0..heads, 0..sequence, 0..half, 1..2]);
+        let rotated =
+            Tensor::cat(vec![second.neg(), first], 4).reshape([batch, heads, sequence, dim]);
         Ok(x * self.cos.clone() + rotated * self.sin.clone())
     }
 }

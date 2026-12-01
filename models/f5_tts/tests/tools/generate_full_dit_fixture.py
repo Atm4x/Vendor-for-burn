@@ -3,7 +3,8 @@ import json
 import math
 import torch
 import torch.nn.functional as F
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
+from x_transformers.x_transformers import RotaryEmbedding, apply_rotary_pos_emb
 
 torch.set_num_threads(1)
 torch.manual_seed(2606)
@@ -114,26 +115,28 @@ def input_embedding(noisy, cond, text, uncond):
     return x + hidden.transpose(1, 2)
 
 def rope(x):
-    bands = torch.exp(torch.arange(0, HEAD_DIM, 2, dtype=torch.float32) * -math.log(10000) / HEAD_DIM)
-    angle = torch.arange(FRAMES, dtype=torch.float32)[:, None] * bands[None, :]
-    cos = torch.cat((angle.cos(), angle.cos()), dim=-1)[None, None]
-    sin = torch.cat((angle.sin(), angle.sin()), dim=-1)[None, None]
-    first, second = x.chunk(2, dim=-1)
-    return x * cos + torch.cat((-second, first), -1) * sin
+    phase, scale = RotaryEmbedding(x.shape[-1]).forward_from_seq_len(x.shape[-2])
+    return apply_rotary_pos_emb(x, phase, scale)
+
+def dit_block(x, time, root, heads):
+    batch, frames, dim = x.shape
+    def heads_first(x):
+        return x.reshape(batch, frames, heads, dim // heads).transpose(1, 2)
+
+    mod = lin(F.silu(time), root + '.attn_norm.linear').chunk(6, 1)
+    att_in = norm(x) * (1 + mod[1].unsqueeze(1)) + mod[0].unsqueeze(1)
+    q = rope(heads_first(lin(att_in, root + '.attn.to_q')))
+    k = rope(heads_first(lin(att_in, root + '.attn.to_k')))
+    v = heads_first(lin(att_in, root + '.attn.to_v'))
+    att = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(batch, frames, dim)
+    x = x + mod[2].unsqueeze(1) * lin(att, root + '.attn.to_out.0')
+    ff_in = norm(x) * (1 + mod[4].unsqueeze(1)) + mod[3].unsqueeze(1)
+    ff = lin(F.gelu(lin(ff_in, root + '.ff.ff.0.0'), approximate='tanh'), root + '.ff.ff.2')
+    return x + mod[5].unsqueeze(1) * ff
 
 def backbone(x, time, trace=None):
     for i in range(DEPTH):
-        root = f'transformer.transformer_blocks.{i}'
-        mod = lin(F.silu(time), root + '.attn_norm.linear').chunk(6, 1)
-        att_in = norm(x) * (1 + mod[1].unsqueeze(1)) + mod[0].unsqueeze(1)
-        q = rope(lin(att_in, root + '.attn.to_q').reshape(x.shape[0], FRAMES, HEADS, HEAD_DIM).transpose(1, 2))
-        k = rope(lin(att_in, root + '.attn.to_k').reshape(x.shape[0], FRAMES, HEADS, HEAD_DIM).transpose(1, 2))
-        v = lin(att_in, root + '.attn.to_v').reshape(x.shape[0], FRAMES, HEADS, HEAD_DIM).transpose(1, 2)
-        att = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(x.shape[0], FRAMES, DIM)
-        x = x + mod[2].unsqueeze(1) * lin(att, root + '.attn.to_out.0')
-        ff_in = norm(x) * (1 + mod[4].unsqueeze(1)) + mod[3].unsqueeze(1)
-        ff = lin(F.gelu(lin(ff_in, root + '.ff.ff.0.0'), approximate='tanh'), root + '.ff.ff.2')
-        x = x + mod[5].unsqueeze(1) * ff
+        x = dit_block(x, time, f'transformer.transformer_blocks.{i}', HEADS)
         if trace is not None:
             trace.append(x.flatten().tolist())
     final_mod = lin(F.silu(time), 'transformer.norm_out.linear').chunk(2, dim=1)
@@ -206,7 +209,7 @@ def case(batch, frames, tokens, timestep, cfg_strength, *, reference_frames=None
 if __name__ == '__main__':
     legacy = case(1, 4, [[2, 4, 1]], 0.37, 2.1)
     save_file({key: tensor.detach().clone() for key, tensor in weights.items()}, HERE / 'dit_full_small.safetensors')
-    (HERE / 'dit_full_expected.json').write_text(json.dumps(legacy, indent=2) + '\n', encoding='utf-8')
+    (HERE / 'dit_full_expected.json').write_text(json.dumps(legacy, indent=2) + '\n', encoding='utf-8', newline='\n')
 
     cases = [
         case(1, 1, [[1]], 0.0, 0.0),
@@ -215,7 +218,7 @@ if __name__ == '__main__':
         case(2, 8, [[2, 4, 1, 3, 7, 0, -1, -1, -1], [1, 5, 3, 2, 4, 7, 0, -1, -1]], 0.51, 1.75),
         case(1, 9, [[0, 3, 4, 6]], 1.0, 1.0),
     ]
-    (HERE / 'dit_full_grid_expected.json').write_text(json.dumps(cases, indent=2) + '\n', encoding='utf-8')
+    (HERE / 'dit_full_grid_expected.json').write_text(json.dumps(cases, indent=2) + '\n', encoding='utf-8', newline='\n')
 
     torch.manual_seed(22122)
     template_prefix = 'transformer.transformer_blocks.0.'
@@ -228,6 +231,14 @@ if __name__ == '__main__':
     DEPTH = 22
     deep = case(1, 3, [[1, 2]], 0.61, 1.9, trace_layers=True)
     save_file({name: value.detach().contiguous() for name, value in weights.items()}, HERE / 'dit_full_22_blocks.safetensors')
-    (HERE / 'dit_full_22_expected.json').write_text(json.dumps(deep, indent=2) + '\n', encoding='utf-8')
+    (HERE / 'dit_full_22_expected.json').write_text(json.dumps(deep, indent=2) + '\n', encoding='utf-8', newline='\n')
+    weights = load_file(HERE / 'dit_block_small.safetensors')
+    block_path = HERE / 'dit_block_expected.json'
+    fixture = json.loads(block_path.read_text(encoding='utf-8'))
+    x = torch.tensor(fixture['input']).reshape(fixture['shape'])
+    time = torch.tensor(fixture['timestep_embedding']).reshape(1, -1)
+    fixture['output'] = dit_block(x, time, 'transformer.transformer_blocks.0', 2).flatten().tolist()
+    fixture['origin'] = 'PyTorch CPU F5 DiTBlock with x-transformers rotary embedding'
+    block_path.write_text(json.dumps(fixture, separators=(',', ':')) + '\n', encoding='utf-8', newline='\n')
     print('F5 DiT: legacy +', len(cases), 'dynamic shape/CFG cases,', sum('sampling_steps' in c for c in cases),
           'Euler trajectories, and', len(deep['layer_states']), 'layer-deep oracle')

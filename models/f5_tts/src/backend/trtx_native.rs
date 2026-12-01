@@ -240,41 +240,34 @@ pub(super) fn rope<'a>(
 ) -> Result<Tensor<'a>> {
     let head_dim = shape.dim / shape.heads;
     let half = head_dim / 2;
-    let mut cosine = Vec::with_capacity(shape.frames * head_dim);
-    let mut sine = Vec::with_capacity(shape.frames * head_dim);
-    for t in 0..shape.frames {
-        for j in 0..head_dim {
-            let freq = (-(10_000.0_f32.ln()) * ((j % half) as f32) * 2.0 / (head_dim as f32)).exp();
-            let phase = (t as f32) * freq;
-            cosine.push(phase.cos());
-            sine.push(phase.sin());
-        }
-    }
+    let (cosine, sine) = crate::rotary::adjacent_pair_coefficients(shape.frames, head_dim);
     let coeff_shape = [1, 1, dims(shape.frames), dims(head_dim)];
     let c = constant(net, &coeff_shape, &cosine)?;
     let s = constant(net, &coeff_shape, &sine)?;
-    let start = [0, 0, 0, 0];
     let size = [
         dims(shape.batch),
         dims(shape.heads),
         dims(shape.frames),
         dims(half),
     ];
-    let x1 = net
-        .add_slice(&x, &start, &size, &[1, 1, 1, 1])
+    let even = net
+        .add_slice(&x, &[0, 0, 0, 0], &size, &[1, 1, 1, 2])
         .map_err(fail)?
         .output(net, 0)
         .map_err(fail)?;
-    let start2 = [0, 0, 0, dims(half)];
-    let x2 = net
-        .add_slice(&x, &start2, &size, &[1, 1, 1, 1])
+    let odd = net
+        .add_slice(&x, &[0, 0, 0, 1], &size, &[1, 1, 1, 2])
         .map_err(fail)?
         .output(net, 0)
         .map_err(fail)?;
-    let minus_x2 = unary(net, x2, UnaryOperation::kNEG)?;
-    let mut concat = net.add_concatenation(&[&minus_x2, &x1]).map_err(fail)?;
-    concat.set_axis(net, 3);
+    let lanes = [size[0], size[1], size[2], size[3], 1];
+    let negative_odd = unary(net, odd, UnaryOperation::kNEG)?;
+    let negative_odd = reshape(net, negative_odd, &lanes)?;
+    let even = reshape(net, even, &lanes)?;
+    let mut concat = net.add_concatenation(&[&negative_odd, &even]).map_err(fail)?;
+    concat.set_axis(net, 4);
     let rotated = concat.output(net, 0).map_err(fail)?;
+    let rotated = reshape(net, rotated, &[size[0], size[1], size[2], dims(head_dim)])?;
     let first = binary(net, x, c, Ew::kPROD)?;
     let second = binary(net, rotated, s, Ew::kPROD)?;
     binary(net, first, second, Ew::kSUM)

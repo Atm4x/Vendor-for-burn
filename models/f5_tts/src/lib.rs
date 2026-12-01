@@ -34,6 +34,13 @@ pub mod pipeline;
 pub mod postprocess;
 pub mod reference;
 pub mod resample;
+#[cfg(any(
+    feature = "cubecl-cpu",
+    feature = "cubecl-cuda",
+    feature = "cubecl-wgpu",
+    feature = "tensorrt-api"
+))]
+mod rotary;
 pub mod speech_edit;
 #[cfg(any(
     feature = "cubecl-cpu",

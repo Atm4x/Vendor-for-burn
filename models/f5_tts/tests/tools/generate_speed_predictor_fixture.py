@@ -1,11 +1,11 @@
 from pathlib import Path
 import json
-import math
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 from safetensors.torch import save_file
+from x_transformers.x_transformers import RotaryEmbedding, apply_rotary_pos_emb
 
 
 class ConvPositionEmbedding(nn.Module):
@@ -28,20 +28,6 @@ class ConvPositionEmbedding(nn.Module):
         return x.transpose(1, 2)
 
 
-def rotate_half(x):
-    first, second = x.chunk(2, dim=-1)
-    return torch.cat((-second, first), dim=-1)
-
-
-def rotary(x):
-    length, dim = x.shape[-2:]
-    freq = torch.arange(0, dim, 2, dtype=x.dtype) / dim
-    inv_freq = 10000 ** (-freq)
-    phase = torch.outer(torch.arange(length, dtype=x.dtype), inv_freq)
-    full_phase = torch.cat((phase, phase), dim=-1)
-    return x * full_phase.cos()[None, None] + rotate_half(x) * full_phase.sin()[None, None]
-
-
 class Attention(nn.Module):
     def __init__(self, dim, heads):
         super().__init__()
@@ -55,8 +41,9 @@ class Attention(nn.Module):
         batch, time, dim = x.shape
         head_dim = dim // self.heads
         shape = lambda y: y.reshape(batch, time, self.heads, head_dim).transpose(1, 2)
-        q = rotary(shape(self.to_q(x)))
-        k = rotary(shape(self.to_k(x)))
+        phase, scale = RotaryEmbedding(head_dim).forward_from_seq_len(time)
+        q = apply_rotary_pos_emb(shape(self.to_q(x)), phase, scale)
+        k = apply_rotary_pos_emb(shape(self.to_k(x)), phase, scale)
         v = shape(self.to_v(x))
         z = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[:, None, None, :], dropout_p=0)
         z = self.to_out(z.transpose(1, 2).reshape(batch, time, dim))
