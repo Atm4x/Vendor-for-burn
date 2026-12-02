@@ -8,6 +8,28 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CUDARC_CUDA_VERSION = '12090'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$installPlan = 'install-plan.json'
+$planPath = Join-Path $PSScriptRoot $installPlan
+$plan = Get-Content -Raw -LiteralPath $planPath | ConvertFrom-Json
+if ($plan.schema_version -ne 1 -or !$plan.models) { throw 'Invalid GigaAM download plan' }
+$models = foreach ($model in $plan.models) {
+    if ($model.service -cne 'asr' -or
+        $model.model_id -cnotmatch '^gigaam_[a-z0-9_]+$' -or
+        $model.source_revision -cnotmatch '^[a-f0-9]{40}$' -or
+        ($model.launch_arguments -join ' ') -cne "--model-id $($model.model_id)" -or
+        $model.downloads.argument -cnotcontains '--checkpoint') {
+        throw "Invalid download plan for $($model.model_id)"
+    }
+    @{
+        model_id = $model.model_id
+        service = $model.service
+        arguments = @($model.launch_arguments)
+        artifact_arguments = @($model.downloads.argument)
+        external_files = @(foreach ($file in $model.downloads) {
+            @{ role = $file.role; argument = $file.argument; name = $file.path }
+        })
+    }
+}
 if (Test-Path -LiteralPath $OutputRoot) { throw 'Use a new staging directory for this package' }
 $assets = Join-Path $OutputRoot 'assets'
 $package = Join-Path $OutputRoot 'package'
@@ -33,25 +55,9 @@ foreach ($kind in @('ctc', 'rnnt')) {
     python (Join-Path $PSScriptRoot 'smoke_worker.py') --exe $exe --checkpoint $checkpoint --config $config --model-id "gigaam_v3_$kind" --backend cpu
 }
 
-Copy-Item -LiteralPath $exe -Destination $package
+Copy-Item -LiteralPath $exe, $planPath -Destination $package
 foreach ($file in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'IPC_STDIO_WORKER.md')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $package
-}
-$models = foreach ($name in @('v3_ctc', 'v3_rnnt', 'v3_e2e_ctc', 'v3_e2e_rnnt', 'v4_ctc', 'v4_rnnt', 'multilingual_ctc', 'multilingual_large_ctc', 'multilingual_v2_rnnt')) {
-    $files = @(@{ role = 'checkpoint'; argument = '--checkpoint'; name = "$name.ckpt" })
-    if ($name.StartsWith('v3_e2e_')) {
-        $files += @{ role = 'tokenizer'; argument = '--tokenizer'; name = "${name}_tokenizer.model" }
-    }
-    if ($name -in @('v4_rnnt', 'multilingual_v2_rnnt')) {
-        $files += @{ role = 'raw_tokenizer'; argument = '--raw-tokenizer'; name = "${name}_raw_tokenizer.model" }
-        $files += @{ role = 'e2e_tokenizer'; argument = '--e2e-tokenizer'; name = "${name}_e2e_tokenizer.model" }
-    }
-    @{
-        model_id = "gigaam_$name"
-        arguments = @('--model-id', "gigaam_$name")
-        artifact_arguments = @($files.argument)
-        external_files = $files
-    }
 }
 [ordered]@{
     schema_version = 1
@@ -74,5 +80,6 @@ $models = foreach ($name in @('v3_ctc', 'v3_rnnt', 'v3_e2e_ctc', 'v3_e2e_rnnt', 
         sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     }
     models = @($models)
+    install_plan = $installPlan
 } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $package 'worker-package.json') -Encoding utf8NoBOM
 Compress-Archive -Path (Join-Path $package '*') -DestinationPath (Join-Path $assets "gigaam-v3_v${Version}_win_x86_64.zip") -CompressionLevel Optimal
