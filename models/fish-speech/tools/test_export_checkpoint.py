@@ -52,7 +52,7 @@ class ExportCheckpointTests(unittest.TestCase):
             checkpoint = root / "firefly.pth"
             config = root / "config.json"
             output = root / "exported"
-            config.write_bytes((Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "firefly_1_5.json").read_bytes())
+            config.write_bytes((Path(__file__).resolve().parents[1] / "resources" / "firefly_1_5.json").read_bytes())
             torch.save({"state_dict": {"generator.head.conv_pre.conv.weight": torch.randn(2, 3, 7),
                                       "optimizer.weight": torch.randn(2, 3)}}, checkpoint)
             manifest = export(checkpoint, config, output, "firefly", "test-fixture-license")

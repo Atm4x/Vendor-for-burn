@@ -30,6 +30,7 @@ base64 = "0.22"
 half = { version = "2.7", features = ["bytemuck"] }
 hound = "3.5"
 rand_chacha = "0.9"
+pytorch-reader = { path = "../../vendor/pytorch-reader-0.22.1" }
 rustfft = "6"
 safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }

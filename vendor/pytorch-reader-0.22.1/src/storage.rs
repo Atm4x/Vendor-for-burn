@@ -130,10 +130,16 @@ pub(crate) struct ZipSource {
 
 impl ZipSource {
     pub fn open(path: &Path) -> Result<Self, PytorchError> { Self::open_layout(path, false, false) }
+    pub(crate) fn from_checkpoint_file(file: File) -> Result<Self, PytorchError> {
+        Self::from_file(file, false, false)
+    }
     pub(crate) fn open_package(path: &Path) -> Result<Self, PytorchError> { Self::open_layout(path, true, false) }
     pub(crate) fn open_script(path: &Path) -> Result<Self, PytorchError> { Self::open_layout(path, false, true) }
     fn open_layout(path: &Path, package: bool, script: bool) -> Result<Self, PytorchError> {
-        let file = File::open(path)?;
+        Self::from_file(File::open(path)?, package, script)
+    }
+
+    fn from_file(file: File, package: bool, script: bool) -> Result<Self, PytorchError> {
         let file_len = file.metadata()?.len();
         // The stream gets a duplicate of the handle rather than an open of its own, so a
         // replacement of `path` cannot slip in between two opens. The duplicate shares the
@@ -214,6 +220,24 @@ impl ZipSource {
     /// claim any decompressed size.
     pub fn pickle(&self) -> io::Result<Vec<u8>> {
         self.read_entry(&format!("{}data.pkl", self.root), MAX_PICKLE_SIZE)
+    }
+
+    pub(crate) fn verified_pickle(&self, verify: fn(&[u8]) -> bool) -> io::Result<Vec<u8>> {
+        let name = format!("{}data.pkl", self.root);
+        let mut archive = lock_ignoring_poison(&self.archive);
+        let index = archive.index_for_name(&name)
+            .ok_or_else(|| invalid_data("checkpoint metadata entry is missing".into()))?;
+        let mut entry = archive
+            .by_index_with_options(index, ZipReadOptions::new().ignore_crc32(true))?;
+        let size = entry.size();
+        if size > MAX_PICKLE_SIZE {
+            return Err(invalid_data("checkpoint metadata exceeds its size limit".into()));
+        }
+        let bytes = read_zip_entry(&mut entry, &name, size, size, self.file_len)?;
+        if !verify(&bytes) {
+            return Err(invalid_data("checkpoint metadata digest mismatch".into()));
+        }
+        Ok(bytes)
     }
 
     /// A small text entry next to `data.pkl` (`version`, `byteorder`, ...), trimmed, if the

@@ -9,6 +9,12 @@
         "--model-id",
         "f5_tts_ru"
       ],
+      "compatible_local": {
+        "--vocos-weights": [{
+          "size_bytes": 54348240,
+          "sha256": "07e5561491cce41f7f90cfdb94b2ff263ff5742c3d89339db99b17ad82cc3f44"
+        }]
+      },
       "downloads": [
         {
           "role": "dit_weights",
@@ -44,6 +50,12 @@
         "--model-id",
         "f5_tts_cross_lingual"
       ],
+      "compatible_local": {
+        "--vocos-weights": [{
+          "size_bytes": 54348240,
+          "sha256": "07e5561491cce41f7f90cfdb94b2ff263ff5742c3d89339db99b17ad82cc3f44"
+        }]
+      },
       "downloads": [
         {
           "role": "dit_weights",

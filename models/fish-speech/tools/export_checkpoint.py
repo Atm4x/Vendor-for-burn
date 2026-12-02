@@ -112,7 +112,7 @@ def canonicalize(checkpoint, component: str):
 def validate_firefly_source_config(config_path: Path):
     if config_path.suffix.lower() != ".json":
         raise ValueError("Firefly exporter requires normalized JSON from normalize_firefly_config.py")
-    reference = json.loads((Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "firefly_1_5.json").read_text(encoding="utf-8"))
+    reference = json.loads((Path(__file__).resolve().parents[1] / "resources" / "firefly_1_5.json").read_text(encoding="utf-8"))
     try:
         supplied = json.loads(config_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, UnicodeError) as exc:

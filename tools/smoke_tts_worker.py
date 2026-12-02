@@ -14,8 +14,7 @@ with tempfile.TemporaryDirectory(prefix="tts-worker-") as directory:
     common = [str(exe), "--ipc-stdio", "--backend", "cuda",
               "--input-dir", directory, "--output-dir", directory]
     if family == "fish-speech-1.5":
-        flags = ["--semantic-config", "--semantic-tokenizer", "--semantic-manifest",
-                 "--semantic-weights", "--firefly-config", "--firefly-manifest", "--firefly-weights"]
+        flags = ["--semantic-config", "--semantic-tokenizer", "--semantic-weights", "--firefly-weights"]
         launches = [common + [value for flag in flags for value in (flag, str(placeholder))]]
     elif family == "f5-tts":
         launches = [
