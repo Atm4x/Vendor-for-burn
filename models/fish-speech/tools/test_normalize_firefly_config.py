@@ -9,7 +9,7 @@ from normalize_firefly_config import normalize_config
 
 class FireflySourceTests(unittest.TestCase):
     def test_reference_literal_is_stable(self):
-        source = Path(__file__).parents[1] / "tests" / "fixtures" / "firefly_1_5.json"
+        source = Path(__file__).parents[1] / "resources" / "firefly_1_5.json"
         reference = json.loads(source.read_text(encoding="utf-8"))
         normalized = normalize_config(f"FIREFLY_GAN_VQ_CONFIG = {reference!r}")
         self.assertEqual(normalized, reference)

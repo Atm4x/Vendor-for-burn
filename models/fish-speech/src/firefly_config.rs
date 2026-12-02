@@ -207,7 +207,7 @@ impl FireflyConfig {
 mod tests {
     use super::*;
 
-    const SOURCE: &str = include_str!("../tests/fixtures/firefly_1_5.json");
+    const SOURCE: &str = include_str!("../resources/firefly_1_5.json");
 
     #[test]
     fn python_fork_firefly_config_matches_fixed_rust_graph() {

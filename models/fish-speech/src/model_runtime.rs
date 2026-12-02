@@ -123,24 +123,8 @@ impl LoadedFishArtifacts {
         let config_bytes = checked_file(&paths.semantic_config, MAX_CONFIG_BYTES)?;
         let firefly_config_bytes = checked_file(&paths.firefly_config_source, MAX_CONFIG_BYTES)?;
         let tokenizer_bytes = checked_file(&paths.semantic_tokenizer, MAX_TOKENIZER_BYTES)?;
-        let config = parse_checkpoint_config(&config_bytes)?;
-        let firefly_config = FireflyConfig::parse_supported(&firefly_config_bytes)?;
-        let tokenizer_text = std::str::from_utf8(&tokenizer_bytes)
-            .map_err(|_| ModelRuntimeError::Invalid("tokenizer.tiktoken is not UTF-8".into()))?;
-        let tokenizer = FishBpeTokenizer::from_tiktoken_text(tokenizer_text)?;
-        let special = tokenizer.special_tokens();
-        let end = special
-            .semantic_begin
-            .checked_add(1024)
-            .ok_or_else(|| ModelRuntimeError::Invalid("Fish semantic token IDs overflow".into()))?;
-        if config.num_codebooks != FIREFLY_GROUPS
-            || end > config.vocab_size
-            || special.im_end >= config.vocab_size
-        {
-            return Err(ModelRuntimeError::Invalid(
-                "semantic vocabulary or codebooks disagree with Fish tokenizer/Firefly".into(),
-            ));
-        }
+        let (config, firefly_config, tokenizer) =
+            Self::parse_sources(&config_bytes, &firefly_config_bytes, &tokenizer_bytes)?;
         let semantic = LoadedWeights::open_with_shard(
             &paths.semantic_dir,
             &paths.semantic_manifest,
@@ -170,6 +154,48 @@ impl LoadedFishArtifacts {
             semantic,
             firefly,
         })
+    }
+
+    pub fn open_upstream(
+        config_path: &Path,
+        tokenizer_path: &Path,
+        semantic_path: &Path,
+        firefly_path: &Path,
+    ) -> Result<Self> {
+        let config_bytes = checked_file(config_path, MAX_CONFIG_BYTES)?;
+        let tokenizer_bytes = checked_file(tokenizer_path, MAX_TOKENIZER_BYTES)?;
+        let firefly_config_bytes = include_bytes!("../resources/firefly_1_5.json");
+        let (config, firefly_config, tokenizer) =
+            Self::parse_sources(&config_bytes, firefly_config_bytes, &tokenizer_bytes)?;
+        let semantic = LoadedWeights::open_upstream(semantic_path, &config_bytes, true)?;
+        let firefly = LoadedWeights::open_upstream(firefly_path, firefly_config_bytes, false)?;
+        Ok(Self { config, firefly_config, tokenizer, semantic, firefly })
+    }
+
+    fn parse_sources(
+        config_bytes: &[u8],
+        firefly_config_bytes: &[u8],
+        tokenizer_bytes: &[u8],
+    ) -> Result<(FishModelConfig, FireflyConfig, FishBpeTokenizer)> {
+        let config = parse_checkpoint_config(config_bytes)?;
+        let firefly_config = FireflyConfig::parse_supported(firefly_config_bytes)?;
+        let tokenizer_text = std::str::from_utf8(tokenizer_bytes)
+            .map_err(|_| ModelRuntimeError::Invalid("tokenizer.tiktoken is not UTF-8".into()))?;
+        let tokenizer = FishBpeTokenizer::from_tiktoken_text(tokenizer_text)?;
+        let special = tokenizer.special_tokens();
+        let end = special
+            .semantic_begin
+            .checked_add(1024)
+            .ok_or_else(|| ModelRuntimeError::Invalid("Fish semantic token IDs overflow".into()))?;
+        if config.num_codebooks != FIREFLY_GROUPS
+            || end > config.vocab_size
+            || special.im_end >= config.vocab_size
+        {
+            return Err(ModelRuntimeError::Invalid(
+                "semantic vocabulary or codebooks disagree with Fish tokenizer/Firefly".into(),
+            ));
+        }
+        Ok((config, firefly_config, tokenizer))
     }
 
     pub fn into_cpu_model(self, seed: u64, mode: SelectionMode) -> Result<CpuFishModel> {
@@ -426,6 +452,29 @@ mod tests {
     use safetensors::tensor::{Dtype, TensorView, serialize};
     use std::collections::BTreeMap;
 
+    #[test]
+    #[ignore = "requires original Fish Audio 1.5 checkpoints"]
+    fn official_pytorch_bundle_loads_without_export() {
+        let root = PathBuf::from(std::env::var_os("FISH_SPEECH_OFFICIAL_CHECKPOINTS").unwrap());
+        let semantic = root.join("model.pth");
+        let strict = pytorch_reader::PytorchReader::new(&semantic).unwrap_err();
+        assert!(strict.to_string().contains("Invalid checksum"));
+        let rejected = pytorch_reader::PytorchReader::from_zip(
+            fs::File::open(&semantic).unwrap(),
+            Some(|_| false),
+        ).unwrap_err();
+        assert!(rejected.to_string().contains("metadata digest mismatch"));
+        let bundle = LoadedFishArtifacts::open_upstream(
+            &root.join("config.json"),
+            &root.join("tokenizer.tiktoken"),
+            &semantic,
+            &root.join("firefly-gan-vq-fsq-8x1024-21hz-generator.pth"),
+        ).unwrap();
+        assert!(bundle.semantic.tensor("layers.0.attention.wqkv.weight").is_ok());
+        assert_eq!(bundle.firefly.manifest().tensors.len(), 450);
+        assert!(bundle.firefly.tensor("head.conv_pre.conv.weight").is_ok());
+    }
+
     fn hash(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
     }
@@ -478,7 +527,7 @@ mod tests {
         fs::create_dir_all(&sem).unwrap();
         fs::create_dir_all(&fire).unwrap();
         let json = br#"{"model_type":"naive","dim":16,"n_head":4,"n_local_heads":2,"n_layer":1,"vocab_size":1292,"num_codebooks":8,"codebook_size":1000,"max_seq_len":32}"#;
-        let firefly_config = include_bytes!("../tests/fixtures/firefly_1_5.json");
+        let firefly_config = include_bytes!("../resources/firefly_1_5.json");
         fs::write(sem.join("config.json"), json).unwrap();
         fs::write(fire.join("config.json"), firefly_config).unwrap();
         let bpe = (0..=255u16)

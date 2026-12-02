@@ -149,6 +149,15 @@ pub struct PytorchReader {
 }
 
 impl PytorchReader {
+    /// Open a ZIP checkpoint from an existing file handle. If supplied, the
+    /// verifier replaces the CRC check for data.pkl only and runs before parsing.
+    pub fn from_zip(file: File, verify_pickle: Option<fn(&[u8]) -> bool>) -> Result<Self> {
+        let Loaded { root, mut metadata } =
+            load_zip_source(ZipSource::from_checkpoint_file(file)?, verify_pickle)?;
+        let tensors = extract_tensors_at(root, None)?;
+        metadata.tensor_count = tensors.len();
+        Ok(Self { tensors, metadata })
+    }
     /// Load a PyTorch checkpoint file
     ///
     /// # Arguments
@@ -506,8 +515,10 @@ fn load_file(path: &Path) -> Result<Loaded> {
 }
 
 fn load_zip(path: &Path) -> Result<Loaded> {
-    let source = ZipSource::open(path)?;
+    load_zip_source(ZipSource::open(path)?, None)
+}
 
+fn load_zip_source(source: ZipSource, verify_pickle: Option<fn(&[u8]) -> bool>) -> Result<Loaded> {
     match source.read_text("byteorder")?.as_deref() {
         None | Some("little") => {}
         Some("big") => return Err(big_endian_error()),
@@ -523,7 +534,10 @@ fn load_zip(path: &Path) -> Result<Loaded> {
     metadata.has_storage_alignment = source.has_entry(".storage_alignment");
     metadata.total_data_size = Some(source.data_size()? as usize);
 
-    let pickle = source.pickle()?;
+    let pickle = match verify_pickle {
+        Some(verify) => source.verified_pickle(verify)?,
+        None => source.pickle()?,
+    };
     let ids = PersistentIds::Storages(Arc::new(StorageSource::Zip(source)));
     let root = read_pickle(&mut Cursor::new(pickle), &ids)?;
 

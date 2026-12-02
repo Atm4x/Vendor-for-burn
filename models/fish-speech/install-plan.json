@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "models": [{
+    "model_id": "fish_speech_1_5",
+    "service": "tts",
+    "source_revision": "275a984d33c33659e39eed41ff5bcd6e67517f4c",
+    "launch_arguments": [],
+    "downloads": [
+      {
+        "role": "semantic_config",
+        "argument": "--semantic-config",
+        "path": "config.json",
+        "url": "https://huggingface.co/fishaudio/fish-speech-1.5/resolve/275a984d33c33659e39eed41ff5bcd6e67517f4c/config.json",
+        "size_bytes": 697,
+        "sha256": "a664db2371b8d3eb1e8caba60b3c4e13c6b82f1192df3f7fa8089141124e521b"
+      },
+      {
+        "role": "semantic_tokenizer",
+        "argument": "--semantic-tokenizer",
+        "path": "tokenizer.tiktoken",
+        "url": "https://huggingface.co/fishaudio/fish-speech-1.5/resolve/275a984d33c33659e39eed41ff5bcd6e67517f4c/tokenizer.tiktoken",
+        "size_bytes": 1698810,
+        "sha256": "065011318f0534795a6479fb9640d05ae308eae6a4b590c7c48f71e472bc8dbc"
+      },
+      {
+        "role": "semantic_weights",
+        "argument": "--semantic-weights",
+        "path": "model.pth",
+        "url": "https://huggingface.co/fishaudio/fish-speech-1.5/resolve/275a984d33c33659e39eed41ff5bcd6e67517f4c/model.pth",
+        "size_bytes": 1275908030,
+        "sha256": "918dc960372cc1b77bbafb14c48ef7a1634ecf75d4eb85b78607223b780d6001"
+      },
+      {
+        "role": "firefly_weights",
+        "argument": "--firefly-weights",
+        "path": "firefly-gan-vq-fsq-8x1024-21hz-generator.pth",
+        "url": "https://huggingface.co/fishaudio/fish-speech-1.5/resolve/275a984d33c33659e39eed41ff5bcd6e67517f4c/firefly-gan-vq-fsq-8x1024-21hz-generator.pth",
+        "size_bytes": 188518579,
+        "sha256": "01b81dbf753224a156c3fe139b88bf0b9a0f54b11bee864f95e66511c3ccd754"
+      }
+    ]
+  }]
+}

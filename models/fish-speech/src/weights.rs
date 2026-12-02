@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+mod upstream;
+
 pub const WEIGHT_MANIFEST_SCHEMA: u32 = 1;
 pub const MODEL_FAMILY: &str = "fish-speech-1.5";
 
@@ -64,7 +66,7 @@ fn valid_hash(hash: &str) -> bool {
 }
 
 fn safe_shard(name: &str) -> bool {
-    name.ends_with(".safetensors")
+    (name.ends_with(".safetensors") || name.ends_with(".pth"))
         && !name.is_empty()
         && !name.contains(['\\', ':'])
         && Path::new(name)
@@ -150,7 +152,13 @@ impl WeightManifest {
 #[derive(Debug)]
 pub struct LoadedWeights {
     manifest: WeightManifest,
-    shards: BTreeMap<String, Vec<u8>>,
+    data: CheckpointData,
+}
+
+#[derive(Debug)]
+enum CheckpointData {
+    Safetensors(BTreeMap<String, Vec<u8>>),
+    PyTorch(BTreeMap<String, upstream::TensorBuffer>),
 }
 
 impl LoadedWeights {
@@ -241,7 +249,7 @@ impl LoadedWeights {
                 )));
             }
         }
-        Ok(Self { manifest, shards })
+        Ok(Self { manifest, data: CheckpointData::Safetensors(shards) })
     }
 
     pub fn manifest(&self) -> &WeightManifest {
@@ -254,11 +262,18 @@ impl LoadedWeights {
             .tensors
             .get(key)
             .ok_or_else(|| WeightError::Invalid(format!("unknown checkpoint key: {key}")))?;
-        let data = self
-            .shards
-            .get(&meta.shard)
-            .ok_or_else(|| WeightError::Invalid(format!("missing shard: {}", meta.shard)))?;
-        Ok(SafeTensors::deserialize(data)?.tensor(key)?)
+        match &self.data {
+            CheckpointData::Safetensors(shards) => {
+                let data = shards.get(&meta.shard)
+                    .ok_or_else(|| WeightError::Invalid(format!("missing shard: {}", meta.shard)))?;
+                Ok(SafeTensors::deserialize(data)?.tensor(key)?)
+            }
+            CheckpointData::PyTorch(tensors) => {
+                let tensor = tensors.get(key)
+                    .ok_or_else(|| WeightError::Invalid(format!("missing checkpoint tensor: {key}")))?;
+                Ok(TensorView::new(tensor.dtype, meta.shape.clone(), &tensor.bytes)?)
+            }
+        }
     }
 
     pub(crate) fn semantic_upload_bytes(

@@ -77,14 +77,35 @@ struct Infer {
     max_new_tokens: usize,
 }
 
+enum WorkerArtifacts {
+    Exported(ModelPaths, Option<PathBuf>, Option<PathBuf>),
+    Upstream {
+        config: PathBuf,
+        tokenizer: PathBuf,
+        semantic: PathBuf,
+        firefly: PathBuf,
+    },
+}
+
+impl WorkerArtifacts {
+    fn open(&self) -> Result<LoadedFishArtifacts, String> {
+        match self {
+            Self::Exported(paths, semantic, firefly) => {
+                LoadedFishArtifacts::open_with_weights(paths, semantic.as_deref(), firefly.as_deref())
+            }
+            Self::Upstream { config, tokenizer, semantic, firefly } => {
+                LoadedFishArtifacts::open_upstream(config, tokenizer, semantic, firefly)
+            }
+        }.map_err(|error| error.to_string())
+    }
+}
+
 struct Worker {
     backend: Backend,
     gpu_index: usize,
     gpu_id: Option<String>,
     seed: u64,
-    paths: ModelPaths,
-    semantic_weights: Option<PathBuf>,
-    firefly_weights: Option<PathBuf>,
+    artifacts: WorkerArtifacts,
     input_dir: PathBuf,
     output_dir: PathBuf,
     model: Option<Runtime>,
@@ -126,12 +147,7 @@ impl Worker {
                 if self.model.is_some() {
                     return Err("model is already loaded".into());
                 }
-                let weights = LoadedFishArtifacts::open_with_weights(
-                    &self.paths,
-                    self.semantic_weights.as_deref(),
-                    self.firefly_weights.as_deref(),
-                )
-                .map_err(|error| error.to_string())?;
+                let weights = self.artifacts.open()?;
                 self.model = Some(self.load_backend(weights)?);
                 Ok(json!({}))
             }
@@ -268,6 +284,7 @@ fn run() -> Result<(), String> {
     }
     let legacy_layout =
         options.contains_key("--semantic-dir") || options.contains_key("--firefly-dir");
+    let exported = options.contains_key("--semantic-manifest") || options.contains_key("--firefly-manifest");
     let mut take = |name: &str| {
         options
             .remove(name)
@@ -282,9 +299,9 @@ fn run() -> Result<(), String> {
         "trt" => return Err("this executable was built without worker-trt".into()),
         _ => return Err(format!("unsupported backend: {backend_arg}")),
     }
-    let firefly_config = absolute_path(Path::new(&take("--firefly-config")?), false)?;
-    let (paths, semantic_weights, firefly_weights) = if legacy_layout {
-        (
+    let artifacts = if legacy_layout {
+        let firefly_config = absolute_path(Path::new(&take("--firefly-config")?), false)?;
+        WorkerArtifacts::Exported(
             ModelPaths::new(
                 absolute_path(Path::new(&take("--semantic-dir")?), true)?,
                 absolute_path(Path::new(&take("--firefly-dir")?), true)?,
@@ -293,7 +310,8 @@ fn run() -> Result<(), String> {
             None,
             None,
         )
-    } else {
+    } else if exported {
+        let firefly_config = absolute_path(Path::new(&take("--firefly-config")?), false)?;
         let semantic_manifest = absolute_path(Path::new(&take("--semantic-manifest")?), false)?;
         let firefly_manifest = absolute_path(Path::new(&take("--firefly-manifest")?), false)?;
         let semantic_dir = semantic_manifest
@@ -304,7 +322,7 @@ fn run() -> Result<(), String> {
             .parent()
             .ok_or("invalid Firefly manifest location")?
             .to_owned();
-        (
+        WorkerArtifacts::Exported(
             ModelPaths {
                 semantic_config: absolute_path(Path::new(&take("--semantic-config")?), false)?,
                 semantic_tokenizer: absolute_path(
@@ -326,6 +344,13 @@ fn run() -> Result<(), String> {
                 false,
             )?),
         )
+    } else {
+        WorkerArtifacts::Upstream {
+            config: absolute_path(Path::new(&take("--semantic-config")?), false)?,
+            tokenizer: absolute_path(Path::new(&take("--semantic-tokenizer")?), false)?,
+            semantic: absolute_path(Path::new(&take("--semantic-weights")?), false)?,
+            firefly: absolute_path(Path::new(&take("--firefly-weights")?), false)?,
+        }
     };
     let input_dir = absolute_path(Path::new(&take("--input-dir")?), true)?;
     let output_dir = absolute_path(Path::new(&take("--output-dir")?), true)?;
@@ -384,9 +409,7 @@ fn run() -> Result<(), String> {
         gpu_index: ordinal,
         gpu_id: gpu_id.map(|id| id.to_string()),
         seed,
-        paths,
-        semantic_weights,
-        firefly_weights,
+        artifacts,
         input_dir,
         output_dir,
         model: None,
