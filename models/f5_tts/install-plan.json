@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "model_id": "f5_tts_ru",
+      "service": "tts",
+      "source_revision": "ea166adeae4c80ec5ee423a671e2bdb83906cf84",
+      "launch_arguments": [
+        "--model-id",
+        "f5_tts_ru"
+      ],
+      "downloads": [
+        {
+          "role": "dit_weights",
+          "argument": "--dit-weights",
+          "path": "dit-weights/model.safetensors",
+          "url": "https://huggingface.co/Misha24-10/F5-TTS_RUSSIAN/resolve/ea166adeae4c80ec5ee423a671e2bdb83906cf84/F5TTS_v1_Base/model_240000_inference.safetensors",
+          "size_bytes": 1348435761,
+          "sha256": "376c29a569c691375a4cd19b8254497204fcd2127ca7168b12cb2b78fa8f54e3"
+        },
+        {
+          "role": "vocos_weights",
+          "argument": "--vocos-weights",
+          "path": "vocos-weights/vocos.safetensors",
+          "url": "https://huggingface.co/charactr/vocos-mel-24khz/resolve/a45a5b48c18be105d87a0d59bece7f46af53bb2d/model.safetensors",
+          "size_bytes": 54348264,
+          "sha256": "7fd11dcafe62b373156b3a12c0199bbc09b0ce1636692f97eef99ffec02fadb2"
+        },
+        {
+          "role": "vocab",
+          "argument": "--vocab",
+          "path": "vocab/vocab.txt",
+          "url": "https://huggingface.co/Misha24-10/F5-TTS_RUSSIAN/resolve/ea166adeae4c80ec5ee423a671e2bdb83906cf84/F5TTS_v1_Base/vocab.txt",
+          "size_bytes": 13800,
+          "sha256": "2a05f992e00af9b0bd3800a8d23e78d520dbd705284ed2eedb5f4bd29398fa3c"
+        }
+      ]
+    },
+    {
+      "model_id": "f5_tts_cross_lingual",
+      "service": "tts",
+      "source_revision": "3a382e5717ca1c7b33df7b4d0ddd9c427eb36def",
+      "launch_arguments": [
+        "--model-id",
+        "f5_tts_cross_lingual"
+      ],
+      "downloads": [
+        {
+          "role": "dit_weights",
+          "argument": "--dit-weights",
+          "path": "dit-weights/model.safetensors",
+          "url": "https://huggingface.co/QingyuLiu1/Cross-Lingual_F5-TTS/resolve/3a382e5717ca1c7b33df7b4d0ddd9c427eb36def/clf5_950000.safetensors",
+          "size_bytes": 1348437809,
+          "sha256": "9c8938b743e7c892a61b0529b54817e9471ed66ad3e63edd7419174b0479679a"
+        },
+        {
+          "role": "vocos_weights",
+          "argument": "--vocos-weights",
+          "path": "vocos-weights/vocos.safetensors",
+          "url": "https://huggingface.co/charactr/vocos-mel-24khz/resolve/a45a5b48c18be105d87a0d59bece7f46af53bb2d/model.safetensors",
+          "size_bytes": 54348264,
+          "sha256": "7fd11dcafe62b373156b3a12c0199bbc09b0ce1636692f97eef99ffec02fadb2"
+        },
+        {
+          "role": "vocab",
+          "argument": "--vocab",
+          "path": "vocab/vocab.txt",
+          "url": "https://huggingface.co/QingyuLiu1/Cross-Lingual_F5-TTS/resolve/3a382e5717ca1c7b33df7b4d0ddd9c427eb36def/vocab.txt",
+          "size_bytes": 11263,
+          "sha256": "67aa7bcc09514bcf77da857c3c661ef6b7982236d2a01e51d188feedc72c4c39"
+        },
+        {
+          "role": "speed_weights",
+          "argument": "--speed-weights",
+          "path": "speed-weights/model.safetensors",
+          "url": "https://huggingface.co/QingyuLiu1/Cross-Lingual_F5-TTS/resolve/3a382e5717ca1c7b33df7b4d0ddd9c427eb36def/syllables_gce_20000.safetensors",
+          "size_bytes": 82119333,
+          "sha256": "2f9f70d4ae4607166eab6525fec7d701d2996fc058ba601ef2c4e3462ca93343"
+        }
+      ]
+    }
+  ]
+}

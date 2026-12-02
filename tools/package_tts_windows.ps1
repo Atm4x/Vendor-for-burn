@@ -27,10 +27,7 @@ $definition = switch ($Family) {
             binary = 'f5-tts-worker'
             trt_required = @('--trt-dll', '--cuda-runtime-dll')
             trt_optional = @('--gpu-id')
-            models = @(
-                @{ model_id = 'f5_tts_ru'; launch_arguments = @('--model-id', 'f5_tts_ru'); artifact_arguments = @('--dit-weights', '--vocos-weights', '--vocab') }
-                @{ model_id = 'f5_tts_cross_lingual'; launch_arguments = @('--model-id', 'f5_tts_cross_lingual'); artifact_arguments = @('--dit-weights', '--vocos-weights', '--vocab', '--speed-weights') }
-            )
+            install_plan = 'install-plan.json'
         }
     }
 }
@@ -44,6 +41,24 @@ $env:BINDGEN_EXTRA_CLANG_ARGS = '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'
 $env:CUDARC_CUDA_VERSION = '12090'
 rustup toolchain install 1.100.0 --profile minimal --no-self-update
 $project = Join-Path $root $definition.project
+$models = $definition.models
+if ($definition.install_plan) {
+    $planPath = Join-Path $project $definition.install_plan
+    $plan = Get-Content -Raw -LiteralPath $planPath | ConvertFrom-Json
+    if ($plan.schema_version -ne 1 -or !$plan.models) { throw 'Invalid TTS download plan' }
+    $models = @(foreach ($model in $plan.models) {
+        if ($model.service -cne 'tts' -or !$model.model_id -or !$model.downloads) {
+            throw "Invalid download plan for $($model.model_id)"
+        }
+        @{
+            model_id = $model.model_id
+            service = $model.service
+            launch_arguments = @($model.launch_arguments)
+            artifact_arguments = @($model.downloads.argument)
+        }
+    })
+    Copy-Item -LiteralPath $planPath -Destination $package
+}
 $manifest = Join-Path $project 'Cargo.toml'
 $target = Join-Path $OutputRoot 'target'
 Push-Location $OutputRoot
@@ -68,7 +83,7 @@ $backendArguments = @{
     wgpu = @{ required = @(); optional = $gpuOptional }
     trt = @{ required = $definition.trt_required; optional = $definition.trt_optional }
 }
-[ordered]@{
+$workerManifest = [ordered]@{
     schema_version = 1
     package_id = $Family
     package_version = $Version
@@ -85,6 +100,8 @@ $backendArguments = @{
         size_bytes = (Get-Item -LiteralPath $exe).Length
         sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     }
-    models = $definition.models
-} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $package 'worker-package.json') -Encoding utf8NoBOM
+    models = $models
+}
+if ($definition.install_plan) { $workerManifest.install_plan = $definition.install_plan }
+$workerManifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $package 'worker-package.json') -Encoding utf8NoBOM
 Compress-Archive -Path (Join-Path $package '*') -DestinationPath (Join-Path $assets "${Family}_v${Version}_win_x86_64.zip") -CompressionLevel Optimal
