@@ -1,0 +1,224 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "model_id": "gigaam_v3_ctc",
+      "service": "asr",
+      "source_revision": "e9bbf2e773eedd217c6f0d3b89b9728c41332b7d",
+      "launch_arguments": [
+        "--model-id",
+        "gigaam_v3_ctc"
+      ],
+      "downloads": [
+        {
+          "role": "checkpoint",
+          "argument": "--checkpoint",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_ctc.ckpt",
+          "path": "v3_ctc.ckpt",
+          "size_bytes": 441714678,
+          "sha256": "a20a9b5b8ed929c4a60141753cd3dd1284138879a46fb4a1cef6430ec019a02f"
+        }
+      ]
+    },
+    {
+      "model_id": "gigaam_v3_rnnt",
+      "service": "asr",
+      "source_revision": "e9bbf2e773eedd217c6f0d3b89b9728c41332b7d",
+      "launch_arguments": [
+        "--model-id",
+        "gigaam_v3_rnnt"
+      ],
+      "downloads": [
+        {
+          "role": "checkpoint",
+          "argument": "--checkpoint",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_rnnt.ckpt",
+          "path": "v3_rnnt.ckpt",
+          "size_bytes": 446390032,
+          "sha256": "6b902433bfdc707c0995f3cb94f033bddc16bd5d0a1cf3bf0ff10d6b5e36ed12"
+        }
+      ]
+    },
+    {
+      "model_id": "gigaam_v3_e2e_ctc",
+      "service": "asr",
+      "source_revision": "e9bbf2e773eedd217c6f0d3b89b9728c41332b7d",
+      "launch_arguments": [
+        "--model-id",
+        "gigaam_v3_e2e_ctc"
+      ],
+      "downloads": [
+        {
+          "role": "checkpoint",
+          "argument": "--checkpoint",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_e2e_ctc.ckpt",
+          "path": "v3_e2e_ctc.ckpt",
+          "size_bytes": 442404646,
+          "sha256": "73e27ec8f904e486ab063d5bb7c6ab701838b7e5a967ee79b71ccc5aefde146f"
+        },
+        {
+          "role": "tokenizer",
+          "argument": "--tokenizer",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_e2e_ctc_tokenizer.model",
+          "path": "v3_e2e_ctc_tokenizer.model",
+          "size_bytes": 240941,
+          "sha256": "0b9a1960898fbfdf5424ab852ea17445eb3da960fba23e977ff100eb0054fbc8"
+        }
+      ]
+    },
+    {
+      "model_id": "gigaam_v3_e2e_rnnt",
+      "service": "asr",
+      "source_revision": "e9bbf2e773eedd217c6f0d3b89b9728c41332b7d",
+      "launch_arguments": [
+        "--model-id",
+        "gigaam_v3_e2e_rnnt"
+      ],
+      "downloads": [
+        {
+          "role": "checkpoint",
+          "argument": "--checkpoint",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_e2e_rnnt.ckpt",
+          "path": "v3_e2e_rnnt.ckpt",
+          "size_bytes": 448929252,
+          "sha256": "f60c62fe45902d967000770a12f260de7c5ac4d4b8e5e852f1df8c548e3958b5"
+        },
+        {
+          "role": "tokenizer",
+          "argument": "--tokenizer",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_e2e_rnnt_tokenizer.model",
+          "path": "v3_e2e_rnnt_tokenizer.model",
+          "size_bytes": 255336,
+          "sha256": "828c12c991019eef952a960661f25a92d6ad279591e2ea466b4aeddf1d20a18a"
+        }
+      ]
+    },
+    {
+      "model_id": "gigaam_v4_ctc",
+      "service": "asr",
+      "source_revision": "e9bbf2e773eedd217c6f0d3b89b9728c41332b7d",
+      "launch_arguments": [
+        "--model-id",
+        "gigaam_v4_ctc"
+      ],
+      "downloads": [
+        {
+          "role": "checkpoint",
+          "argument": "--checkpoint",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v4_ctc.ckpt",
+          "path": "v4_ctc.ckpt",
+          "size_bytes": 472398109,
+          "sha256": "ba841f31bfbaaadb0bf6501549e6875d5881b77285ba68e1479b381e74d32ba3"
+        }
+      ]
+    },
+    {
+      "model_id": "gigaam_v4_rnnt",
+      "service": "asr",
+      "source_revision": "e9bbf2e773eedd217c6f0d3b89b9728c41332b7d",
+      "launch_arguments": [
+        "--model-id",
+        "gigaam_v4_rnnt"
+      ],
+      "downloads": [
+        {
+          "role": "checkpoint",
+          "argument": "--checkpoint",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v4_rnnt.ckpt",
+          "path": "v4_rnnt.ckpt",
+          "size_bytes": 486368170,
+          "sha256": "3b44d3f09af3619e5a36efa86debc2807158e077457d41f683b9155ca7bd5f19"
+        },
+        {
+          "role": "raw_tokenizer",
+          "argument": "--raw-tokenizer",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v4_rnnt_raw_tokenizer.model",
+          "path": "v4_rnnt_raw_tokenizer.model",
+          "size_bytes": 15374,
+          "sha256": "dcbe2598d1b374065091832970593a06065d498a43fbb1787de73e180d0556bc"
+        },
+        {
+          "role": "e2e_tokenizer",
+          "argument": "--e2e-tokenizer",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v4_rnnt_e2e_tokenizer.model",
+          "path": "v4_rnnt_e2e_tokenizer.model",
+          "size_bytes": 14686,
+          "sha256": "f547bcb38e071694ef1ddb25d9d40c86b4ab88cd0b16ab9fd52f27dd52c48e39"
+        }
+      ]
+    },
+    {
+      "model_id": "gigaam_multilingual_ctc",
+      "service": "asr",
+      "source_revision": "e9bbf2e773eedd217c6f0d3b89b9728c41332b7d",
+      "launch_arguments": [
+        "--model-id",
+        "gigaam_multilingual_ctc"
+      ],
+      "downloads": [
+        {
+          "role": "checkpoint",
+          "argument": "--checkpoint",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/multilingual_ctc.ckpt",
+          "path": "multilingual_ctc.ckpt",
+          "size_bytes": 883212109,
+          "sha256": "24aa92be5994fa8b9f1ce40fe59fc9693de0ce6af415011b7c0b4480c7fcf733"
+        }
+      ]
+    },
+    {
+      "model_id": "gigaam_multilingual_large_ctc",
+      "service": "asr",
+      "source_revision": "e9bbf2e773eedd217c6f0d3b89b9728c41332b7d",
+      "launch_arguments": [
+        "--model-id",
+        "gigaam_multilingual_large_ctc"
+      ],
+      "downloads": [
+        {
+          "role": "checkpoint",
+          "argument": "--checkpoint",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/multilingual_large_ctc.ckpt",
+          "path": "multilingual_large_ctc.ckpt",
+          "size_bytes": 2341654513,
+          "sha256": "47626500d4d680d0483ad79ba578f1e35ca63cc9d203f06889b1ba76db2a9741"
+        }
+      ]
+    },
+    {
+      "model_id": "gigaam_multilingual_v2_rnnt",
+      "service": "asr",
+      "source_revision": "e9bbf2e773eedd217c6f0d3b89b9728c41332b7d",
+      "launch_arguments": [
+        "--model-id",
+        "gigaam_multilingual_v2_rnnt"
+      ],
+      "downloads": [
+        {
+          "role": "checkpoint",
+          "argument": "--checkpoint",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/multilingual_v2_rnnt.ckpt",
+          "path": "multilingual_v2_rnnt.ckpt",
+          "size_bytes": 1574887968,
+          "sha256": "dc962fb3c9f975bf3add59820a516256aa6f8dac29d4d2274120f6b2df360464"
+        },
+        {
+          "role": "raw_tokenizer",
+          "argument": "--raw-tokenizer",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/multilingual_v2_rnnt_raw_tokenizer.model",
+          "path": "multilingual_v2_rnnt_raw_tokenizer.model",
+          "size_bytes": 26877,
+          "sha256": "c51fe228b747218891e3facdaeda12957065f4238452c377f38f76d3c2d4c423"
+        },
+        {
+          "role": "e2e_tokenizer",
+          "argument": "--e2e-tokenizer",
+          "url": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/multilingual_v2_rnnt_e2e_tokenizer.model",
+          "path": "multilingual_v2_rnnt_e2e_tokenizer.model",
+          "size_bytes": 54214,
+          "sha256": "3b049685e51a893350452f31613b47f4bd7640857f53facdf32266de82df3c0a"
+        }
+      ]
+    }
+  ]
+}
