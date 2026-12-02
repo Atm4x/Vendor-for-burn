@@ -46,6 +46,8 @@ foreach ($entry in $index.packages) {
 
 New-Item -ItemType Directory -Path $OutputRoot | Out-Null
 $upload = @()
+$modelAssets = @{}
+$modelSources = @{}
 $replaced = @()
 $updated = $false
 $knownZips = @{}
@@ -63,6 +65,7 @@ foreach ($worker in ($Matrix | ConvertFrom-Json).include) {
     $knownZips.Add($name, $true)
     $zip = $matching[0]
     $archive = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
+    $downloads = @()
     try {
         $manifests = @($archive.Entries | Where-Object FullName -CIn @('worker-package.json', 'worker-manifest.json'))
         if ($manifests.Count -ne 1) { throw "Expected one worker manifest in $name" }
@@ -83,6 +86,12 @@ foreach ($worker in ($Matrix | ConvertFrom-Json).include) {
             $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()
         } finally { $stream.Dispose() }
         if ($hash -cne $manifest.executable.sha256) { throw "Worker executable SHA-256 does not match in $name" }
+        if ($manifest.install_plan) {
+            $plan = $archive.GetEntry($manifest.install_plan)
+            if (!$plan -or $plan.Length -gt 1MB) { throw "Missing or oversized download plan in $name" }
+            $reader = [IO.StreamReader]::new($plan.Open())
+            try { $downloads = ($reader.ReadToEnd() | ConvertFrom-Json).models.downloads } finally { $reader.Dispose() }
+        }
     } finally {
         $archive.Dispose()
     }
@@ -98,6 +107,32 @@ foreach ($worker in ($Matrix | ConvertFrom-Json).include) {
     }
     $digest = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($previous -and $previous.sha256 -ceq $digest) { continue }
+
+    $assetPrefix = 'https://github.com/Atm4x/Vendor-for-burn/releases/download/native-workers-v1.0.0/'
+    foreach ($download in $downloads) {
+        if (!$download.url -or !$download.url.StartsWith($assetPrefix, [StringComparison]::Ordinal)) { continue }
+        $assetName = $download.url.Substring($assetPrefix.Length)
+        $hash = $download.sha256
+        $size = $download.size_bytes
+        if ($hash -cnotmatch '^[a-f0-9]{64}$' -or $size -le 0 -or
+            $assetName -cnotmatch "^$([regex]::Escape($worker.id))-model-$($hash.Substring(0, 16))-[a-z-]+\.(json|safetensors)$") {
+            throw "Invalid model asset '$assetName'"
+        }
+        if ($assets[$assetName] -or $modelAssets[$assetName]) {
+            $known = if ($assets[$assetName]) { $assets[$assetName] } else { $modelAssets[$assetName] }
+            if ($known.size -ne $size -or $known.digest -cne "sha256:$hash") {
+                throw "Model asset identity collision at '$assetName'"
+            }
+            continue
+        }
+        $file = Get-Item -LiteralPath (Join-Path $zip.DirectoryName $assetName)
+        if ($file.Length -ne $size -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) {
+            throw "Model asset '$assetName' does not match the worker plan"
+        }
+        $modelAssets[$assetName] = @{ size = $size; digest = "sha256:$hash" }
+        $modelSources[$assetName] = $file.FullName
+        $upload += $assetName
+    }
 
     if ($assets[$name] -and $assets[$name].digest -cne "sha256:$digest") {
         $name = "$([IO.Path]::GetFileNameWithoutExtension($name))-$($digest.Substring(0, 12)).zip"
@@ -124,6 +159,10 @@ foreach ($worker in ($Matrix | ConvertFrom-Json).include) {
 if ($zips.Count -ne $knownZips.Count) { throw 'Unexpected Windows package in the build artifacts' }
 if (!$updated) { return }
 
+foreach ($name in $modelSources.Keys) {
+    Copy-Item -LiteralPath $modelSources[$name] -Destination (Join-Path $OutputRoot $name)
+}
+
 [ordered]@{
     schema_version = 2
     os = 'windows'
@@ -133,4 +172,5 @@ if (!$updated) { return }
 [ordered]@{
     upload = @($upload)
     replaced = @($replaced)
+    model_assets = $modelAssets
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputRoot 'publication.json') -Encoding utf8NoBOM

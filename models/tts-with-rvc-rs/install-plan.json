@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "model_id": "rvc_v2",
+      "service": "voice_conversion",
+      "source_revision": "bc7576fa9b21e8a880e37c469c23e4d3e2d76cfb",
+      "launch_arguments": ["--name", "rvc_v2"],
+      "downloads": [
+        {
+          "role": "hubert",
+          "argument": "--hubert",
+          "path": "hubert_base.pt",
+          "url": "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/bc7576fa9b21e8a880e37c469c23e4d3e2d76cfb/hubert_base.pt",
+          "size_bytes": 189507909,
+          "sha256": "f54b40fd2802423a5643779c4861af1e9ee9c1564dc9d32f54f20b5ffba7db96"
+        },
+        {
+          "role": "rmvpe",
+          "argument": "--rmvpe",
+          "path": "rmvpe.pt",
+          "url": "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/bc7576fa9b21e8a880e37c469c23e4d3e2d76cfb/rmvpe.pt",
+          "size_bytes": 181189687,
+          "sha256": "a5ed4719f59085d1affc5d81354c70828c740584f2d24e782523345a6a278962"
+        }
+      ]
+    }
+  ]
+}

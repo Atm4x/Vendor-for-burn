@@ -15,10 +15,8 @@ $definition = switch ($Family) {
             binary = 'fish-speech-worker'
             trt_required = @('--trt-dll', '--trt-cache-dir')
             trt_optional = @('--cuda-runtime-dll', '--gpu-index', '--gpu-id')
-            models = @(@{
-                model_id = 'fish_speech_1_5'
-                artifact_arguments = @('--semantic-config', '--semantic-tokenizer', '--semantic-manifest', '--semantic-weights', '--firefly-config', '--firefly-manifest', '--firefly-weights')
-            })
+            install_plan = 'install-plan.json'
+            prepare_model_assets = 'tools/prepare_download_plan.py'
         }
     }
     'f5-tts' {
@@ -43,7 +41,12 @@ rustup toolchain install 1.100.0 --profile minimal --no-self-update
 $project = Join-Path $root $definition.project
 $models = $definition.models
 if ($definition.install_plan) {
-    $planPath = Join-Path $project $definition.install_plan
+    $planPath = Join-Path $package $definition.install_plan
+    if ($definition.prepare_model_assets) {
+        python (Join-Path $project $definition.prepare_model_assets) --scratch (Join-Path $OutputRoot 'model-export') --assets $assets --package $package
+    } else {
+        Copy-Item -LiteralPath (Join-Path $project $definition.install_plan) -Destination $package
+    }
     $plan = Get-Content -Raw -LiteralPath $planPath | ConvertFrom-Json
     if ($plan.schema_version -ne 1 -or !$plan.models) { throw 'Invalid TTS download plan' }
     $models = @(foreach ($model in $plan.models) {
@@ -57,7 +60,6 @@ if ($definition.install_plan) {
             artifact_arguments = @($model.downloads.argument)
         }
     })
-    Copy-Item -LiteralPath $planPath -Destination $package
 }
 $manifest = Join-Path $project 'Cargo.toml'
 $target = Join-Path $OutputRoot 'target'

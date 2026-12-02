@@ -97,6 +97,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: matrix.id == 'fish-speech-1.5'
+        with:
+          python-version: '3.12'
+      - name: Install Fish Speech export dependencies
+        if: matrix.id == 'fish-speech-1.5'
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install safetensors==0.6.2 numpy==2.2.6
       - name: Build and stage ${{ matrix.id }}
         shell: pwsh
         env:
@@ -116,7 +125,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-worker-${{ matrix.id }}
-          path: ${{ runner.temp }}/native-worker/assets/${{ matrix.id }}_v${{ matrix.version }}_win_x86_64.zip
+          path: |
+            ${{ runner.temp }}/native-worker/assets/${{ matrix.id }}_v${{ matrix.version }}_win_x86_64.zip
+            ${{ runner.temp }}/native-worker/assets/${{ matrix.id }}-model-*
           if-no-files-found: error
           retention-days: 14
 
