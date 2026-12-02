@@ -19,6 +19,11 @@ Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $root 'rvc-worker.e
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'IPC_STDIO_WORKER.md') -Destination $root
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'distribution.json') -Destination $root
 $binary = Join-Path $root 'rvc-worker.exe'
+$installPlan = 'install-plan.json'
+$plan = Get-Content -LiteralPath (Join-Path $PSScriptRoot $installPlan) -Raw | ConvertFrom-Json
+$plan.models[0].model_id = $Name
+$plan.models[0].launch_arguments = @('--name', $Name)
+$plan | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $root $installPlan) -Encoding utf8NoBOM
 $manifest = [ordered]@{
     schema_version = 1
     package_id = 'rvc-v2'
@@ -36,10 +41,11 @@ $manifest = [ordered]@{
         sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
     }
     required_launch_arguments = @('--backend', '--voice', '--hubert', '--rmvpe', '--input-dir', '--output-dir')
+    install_plan = $installPlan
     private_weights_included = $false
 }
 . (Join-Path $PSScriptRoot '../../tools/windows_worker_runtime.ps1')
 if ($runtime = Get-NativeWorkerRuntimeArguments $Backend) { $manifest.native_runtime = $runtime }
 if ($Backend.Count -eq 1) { $manifest.backend = $Backend[0] }
 $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $root 'worker-manifest.json') -Encoding utf8NoBOM
-Write-Host 'Worker packaged without model assets; supply explicit weight paths at launch.'
+Write-Host 'Worker packaged with a download plan for its engine weights.'
