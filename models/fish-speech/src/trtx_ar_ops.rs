@@ -570,6 +570,7 @@ pub(crate) fn lower_gqa_attention_prefix<'network>(
     keys: &Tensor<'network>,
     values: &Tensor<'network>,
     prefix: &Tensor<'network>,
+    pack_query_heads: bool,
 ) -> Result<Tensor<'network>, LoweringError> {
     let q = require_dimensions(network, query, 4, DataType::kFLOAT)?;
     let scale = (q[3] as f32).sqrt().recip();
@@ -593,6 +594,21 @@ pub(crate) fn lower_gqa_attention_prefix<'network>(
         .map_err(trt)?
         .output(network, 0)
         .map_err(trt)?;
+    let query = if pack_query_heads {
+        let k = require_dimensions(network, keys, 4, DataType::kBF16)?;
+        if q[2] != 1 || q[1] % k[1] != 0 {
+            return Err(LoweringError::InvalidBlueprint(
+                "packed attention requires one decode token and evenly grouped query heads".into(),
+            ));
+        }
+        // Every query head in a group attends to the same prefix at the same token position.
+        let mut pack = network.add_shuffle(&query).map_err(trt)?;
+        pack.set_reshape_dimensions(network, &[q[0], k[1], q[1] / k[1], q[3]])
+            .map_err(trt)?;
+        pack.output(network, 0).map_err(trt)?
+    } else {
+        query
+    };
     let causal = if q[2] == 1 {
         trtx_sys::CausalMaskKind::kNONE
     } else {
@@ -615,7 +631,9 @@ pub(crate) fn lower_gqa_attention_prefix<'network>(
         .output(network, 0)
         .map_err(trt)?;
     let mut restore = network.add_shuffle(&float).map_err(trt)?;
-    restore.set_first_transpose(network, &[0, 2, 1, 3]).map_err(trt)?;
+    if !pack_query_heads {
+        restore.set_first_transpose(network, &[0, 2, 1, 3]).map_err(trt)?;
+    }
     restore.set_reshape_dimensions(network, &[q[0], q[2], q[1] * q[3]]).map_err(trt)?;
     restore.output(network, 0).map_err(trt)
 }

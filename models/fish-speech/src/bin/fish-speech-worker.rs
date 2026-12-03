@@ -420,7 +420,20 @@ fn run() -> Result<(), String> {
             if let Some(id) = gpu_id {
                 ordinal = gpu_device_resolver::resolve_cuda_ordinal(id).map_err(|e| e.to_string())?.device;
             }
-            Backend::Trt { config: trt::TrtLaunch { library, cache, cuda_runtime }, ordinal }
+            let capture_cuda_graphs = match options.remove("--trt-cuda-graph").as_deref() {
+                None | Some("on") => true,
+                Some("off") => false,
+                Some(_) => return Err("--trt-cuda-graph must be on or off".into()),
+            };
+            Backend::Trt {
+                config: trt::TrtLaunch {
+                    library,
+                    cache,
+                    cuda_runtime,
+                    capture_cuda_graphs,
+                },
+                ordinal,
+            }
         }
         _ => return Err(format!("unsupported backend: {backend_arg}")),
     };

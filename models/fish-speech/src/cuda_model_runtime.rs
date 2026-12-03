@@ -39,6 +39,7 @@ pub struct CudaRuntimeOptions {
     pub device_memory_limit_bytes: usize,
     pub max_profiled_new_tokens: usize,
     pub reusable_dual_ar: bool,
+    pub capture_cuda_graphs: bool,
     pub gpu_identity: String,
     pub tensorrt_version: String,
     pub driver_version: String,
@@ -340,6 +341,8 @@ impl CudaSemanticGenerator {
     ) -> CachedArDispatchConfig<'a> {
         CachedArDispatchConfig {
             canonical_segments: options.reusable_dual_ar && kind == ModelKind::DualAr,
+            capture_cuda_graphs: options.capture_cuda_graphs
+                || options.build_flags.split(',').any(|flag| flag.trim() == "cuda-graph"),
             model_sha256: &checkpoint.manifest().source_checkpoint_sha256,
             gpu_identity: &options.gpu_identity,
             tensorrt_version: &options.tensorrt_version,
@@ -631,6 +634,7 @@ mod tests {
             device_memory_limit_bytes: 16384,
             max_profiled_new_tokens: 4,
             reusable_dual_ar: false,
+            capture_cuda_graphs: false,
             gpu_identity: "test-sm89".into(),
             tensorrt_version: "1.7-test".into(),
             driver_version: "test-driver".into(),

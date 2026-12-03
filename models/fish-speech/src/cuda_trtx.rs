@@ -164,6 +164,7 @@ where
 
 pub struct CachedArDispatchConfig<'a> {
     pub canonical_segments: bool,
+    pub capture_cuda_graphs: bool,
     pub model_sha256: &'a str,
     pub gpu_identity: &'a str,
     pub tensorrt_version: &'a str,
@@ -440,10 +441,7 @@ impl ResidentTrtContexts {
                 image.bytes.as_ref(),
                 memory,
                 scratch_pool,
-                config
-                    .build_flags
-                    .split(',')
-                    .any(|flag| flag.trim() == "cuda-graph"),
+                config.capture_cuda_graphs,
                 saved_kernels.as_deref(),
             )?;
         }

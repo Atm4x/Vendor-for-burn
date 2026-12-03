@@ -16,6 +16,7 @@ pub struct TrtLaunch {
     pub library: PathBuf,
     pub cuda_runtime: Option<PathBuf>,
     pub cache: PathBuf,
+    pub capture_cuda_graphs: bool,
 }
 
 impl TrtLaunch {
@@ -67,6 +68,7 @@ impl TrtLaunch {
                         .min(MAX_DEVICE_MEMORY_BYTES),
                     max_profiled_new_tokens: 2048,
                     reusable_dual_ar: true,
+                    capture_cuda_graphs: self.capture_cuda_graphs,
                     gpu_identity: format!("{name}-sm{major}{minor}"),
                     tensorrt_version: version,
                     driver_version: driver.to_string(),

@@ -130,7 +130,9 @@ pub fn parameterize_slow(
                         mask = Some(binding);
                         binding
                     };
-                    step.primitive = if fused_attention {
+                    step.primitive = if fused_attention && frames == 1 && q_heads > kv_heads {
+                        TrtPrimitive::PackedDecodeAttentionPrefix
+                    } else if fused_attention {
                         TrtPrimitive::GqaAttentionPrefix
                     } else {
                         TrtPrimitive::GqaAttentionMasked { q_heads, kv_heads }
@@ -208,7 +210,9 @@ pub fn positioned_slow(
                         "Slow decode contains position-specialized TensorRT operators",
                     ));
                 }
-                TrtPrimitive::GqaAttentionMasked { .. } | TrtPrimitive::GqaAttentionPrefix => {
+                TrtPrimitive::GqaAttentionMasked { .. }
+                | TrtPrimitive::GqaAttentionPrefix
+                | TrtPrimitive::PackedDecodeAttentionPrefix => {
                     masked_networks += 1;
                 }
                 _ => {}
@@ -315,6 +319,31 @@ mod tests {
         ar_rotary::fish_rope_coefficients, ar_stream_plan::ArStreamPlan, config::FishModelConfig,
         transformer_ir::TransformerIrFactory,
     };
+
+    #[test]
+    fn only_a_single_decode_query_can_pack_heads_as_attention_rows() {
+        let config = FishModelConfig::synthetic_dual_ar_fixture();
+        let capacity = config.max_seq_len;
+        let factory = TransformerIrFactory::new(&config).unwrap();
+        let mut decode = ArStreamPlan::from_graph(&factory.slow_decode(capacity).unwrap()).unwrap();
+        let mut prefill = ArStreamPlan::from_graph(&factory.slow_prefill_tile(capacity, 4).unwrap())
+            .unwrap();
+        parameterize_slow(&mut decode, capacity, 1, false, true).unwrap();
+        parameterize_slow(&mut prefill, capacity, 4, true, true).unwrap();
+        let packed_layers = |plan: &ArStreamPlan| {
+            plan.phases
+                .iter()
+                .filter_map(|phase| match phase {
+                    ArStreamPhase::Network(network) => Some(network.steps.iter()),
+                    ArStreamPhase::KvWrites(_) => None,
+                })
+                .flatten()
+                .filter(|step| step.primitive == TrtPrimitive::PackedDecodeAttentionPrefix)
+                .count()
+        };
+        assert_eq!(packed_layers(&decode), config.slow.layers);
+        assert_eq!(packed_layers(&prefill), 0);
+    }
 
     #[test]
     fn prefill_reuses_networks_and_leaves_the_next_real_decode_slot_free() {

@@ -53,6 +53,7 @@ pub enum TrtPrimitive {
         kv_heads: usize,
     },
     GqaAttentionPrefix,
+    PackedDecodeAttentionPrefix,
     KvActivePrefix {
         active_len: usize,
     },
