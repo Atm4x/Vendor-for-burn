@@ -10,6 +10,7 @@ use native_worker_ipc::runtime::configure_native_libraries;
 use sha2::{Digest, Sha256};
 
 const MIB: usize = 1 << 20;
+const MAX_DEVICE_MEMORY_BYTES: usize = 7 << 30;
 
 pub struct TrtLaunch {
     pub library: PathBuf,
@@ -57,7 +58,9 @@ impl TrtLaunch {
                     engine_cache_per_engine_bytes: 4 << 30,
                     engine_cache_resident_bytes: 5 << 30,
                     workspace_bytes: 256 * MIB,
-                    device_memory_limit_bytes: free.saturating_sub(256 * MIB).min(5 << 30),
+                    device_memory_limit_bytes: free
+                        .saturating_sub(256 * MIB)
+                        .min(MAX_DEVICE_MEMORY_BYTES),
                     max_profiled_new_tokens: 2048,
                     gpu_identity: format!("{name}-sm{major}{minor}"),
                     tensorrt_version: version,
