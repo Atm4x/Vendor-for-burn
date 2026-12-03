@@ -5,6 +5,7 @@ use cubecl::{
 };
 use fish_speech_core::{
     cpu_weighted_ar::SelectionMode,
+    prompt::ReferenceExample,
     synthesis::{AcousticDecoder, SemanticGenerator, SynthesisRequest, SynthesisSample},
 };
 use fish_speech_vendor::{
@@ -135,13 +136,14 @@ impl Worker {
     }
 
     fn command(&mut self, name: &str, payload: Value) -> Result<Value, String> {
-        if name != "infer" && payload != json!({}) {
+        if !matches!(name, "infer" | "precompile") && payload != json!({}) {
             return Err("unexpected command payload".into());
         }
         match name {
             "capabilities" => Ok(
                 json!({"service":"tts","tts_contract_version":1,"backend":self.backend.name(),
-                "model_id":"fish_speech_1_5","reference_formats":["wav"],"requires_reference_text":true}),
+                "model_id":"fish_speech_1_5","reference_formats":["wav"],"requires_reference_text":true,
+                "precompile_profiles":self.backend.name() == "trt"}),
             ),
             "load" => {
                 if self.model.is_some() {
@@ -162,11 +164,11 @@ impl Worker {
                 "backend":self.backend.name(),"gpu_index":self.gpu_id.is_none().then_some(self.gpu_index),
                 "gpu_id":self.gpu_id,"seed":self.seed}),
             ),
-            "infer" => {
+            "infer" | "precompile" => {
                 let model = self
                     .model
                     .as_mut()
-                    .filter(|_| self.ready)
+                    .filter(|_| self.ready || name == "precompile")
                     .ok_or("model is not ready")?;
                 let request: Infer =
                     serde_json::from_value(payload).map_err(|error| error.to_string())?;
@@ -189,6 +191,18 @@ impl Worker {
                     audio: &wav,
                     text: &request.reference_text,
                 }];
+                if name == "precompile" {
+                    #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
+                    if let Runtime::Trt(model) = model {
+                        let refs = model.prepare_references(&references, CachePolicy::On)
+                            .map_err(|error| error.to_string())?;
+                        let config = model.config().map_err(|error| error.to_string())?;
+                        let profile = synthesis_request(&request.text, &refs, config.num_codebooks, request.max_new_tokens);
+                        let (prompt_tokens, engines) = model.precompile(&profile).map_err(|error| error.to_string())?;
+                        return Ok(json!({"prompt_tokens":prompt_tokens,"max_new_tokens":request.max_new_tokens,"ar_engines":engines}));
+                    }
+                    return Err("precompile requires the TensorRT backend".into());
+                }
                 let audio = model.synthesize(&request.text, &references, request.max_new_tokens)?;
                 if audio.pcm.is_empty() || audio.pcm.iter().any(|sample| !sample.is_finite()) {
                     return Err("invalid generated audio".into());
@@ -223,23 +237,32 @@ fn synthesize<G: SemanticGenerator, D: AcousticDecoder>(
             .map_err(|error| error.to_string())?
     };
     let config = model.config().map_err(|error| error.to_string())?;
-    let request = SynthesisRequest {
-        text,
-        references: &references,
-        num_samples: 1,
-        num_codebooks: config.num_codebooks,
-        iterative_prompt: false,
-        chunk_length: 100,
-        max_context_length: 2048,
-        max_new_tokens,
-        sampling: Default::default(),
-    };
+    let request = synthesis_request(text, &references, config.num_codebooks, max_new_tokens);
     model
         .synthesize(&request, || false, false, |_| Ok(()))
         .map_err(|error| error.to_string())?
         .into_iter()
         .next()
         .ok_or("Fish Speech returned no sample".into())
+}
+
+fn synthesis_request<'a>(
+    text: &'a str,
+    references: &'a [ReferenceExample],
+    num_codebooks: usize,
+    max_new_tokens: usize,
+) -> SynthesisRequest<'a> {
+    SynthesisRequest {
+        text,
+        references,
+        num_samples: 1,
+        num_codebooks,
+        iterative_prompt: false,
+        chunk_length: 100,
+        max_context_length: 2048,
+        max_new_tokens,
+        sampling: Default::default(),
+    }
 }
 
 fn encode_wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> {

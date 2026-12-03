@@ -22,7 +22,7 @@ use crate::{
     cuda_naive_generation::{PreparedNaiveArPlans, generate_prepared_cuda_naive},
     cuda_semantic_sampling::CudaSemanticSampler,
     cuda_stream::CudaScratchPool,
-    cuda_trtx::{CachedArDispatchConfig, ResidentCudaAr, prepare_resident_cuda_ar},
+    cuda_trtx::{CachedArDispatchConfig, ResidentCudaAr, precompile_cuda_ar, prepare_resident_cuda_ar},
     device_memory::DeviceMemoryBudget,
     model_runtime::{FishModel, LoadedFishArtifacts, ModelPaths, ModelRuntimeError, Result},
     trtx_cache::EngineRegistry,
@@ -291,7 +291,7 @@ impl CudaSemanticGenerator {
         } else {
             requested_new_tokens
         };
-        let plans = self.cached_request(prompt, tokens)?;
+        let plans = self.cached_request(prompt.length(), tokens)?;
         let config = Self::dispatch_config(&self.options, self.config.kind, &self.checkpoint);
         let count = prepare_resident_cuda_ar(
             &mut self.resident,
@@ -308,6 +308,28 @@ impl CudaSemanticGenerator {
         let _fast = CudaFastSampler::new(&context)?;
         let _semantic = CudaSemanticSampler::new(&context)?;
         Ok(count)
+    }
+
+    pub(crate) fn precompile_request(
+        &mut self,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+    ) -> FishResult<usize> {
+        let tokens = if self.config.kind == ModelKind::Naive {
+            normalized_naive_tokens(&self.config, prompt_tokens, max_new_tokens)?
+        } else {
+            max_new_tokens
+        };
+        let plans = self.cached_request(prompt_tokens, tokens)?;
+        let config = Self::dispatch_config(&self.options, self.config.kind, &self.checkpoint);
+        precompile_cuda_ar(
+            &self.registry,
+            &config,
+            &plans.ar_plans(),
+            self.options.device_ordinal,
+            &self.memory,
+            &self.scratch_pool,
+        )
     }
 
     fn dispatch_config<'a>(
@@ -360,7 +382,7 @@ impl CudaSemanticGenerator {
 
     fn cached_request(
         &mut self,
-        prompt: &EncodedConversation,
+        prompt_tokens: usize,
         max_new_tokens: usize,
     ) -> FishResult<Arc<PreparedCudaArPlans>> {
         if max_new_tokens > self.options.max_profiled_new_tokens {
@@ -371,8 +393,8 @@ impl CudaSemanticGenerator {
         let config = &self.config;
         let weights = &self.checkpoint.manifest().tensors;
         self.prepared
-            .get_or_prepare(prompt.length(), max_new_tokens, || {
-                let mut plans = PreparedCudaArPlans::new(config, prompt.length(), max_new_tokens)?;
+            .get_or_prepare(prompt_tokens, max_new_tokens, || {
+                let mut plans = PreparedCudaArPlans::new(config, prompt_tokens, max_new_tokens)?;
                 if self.options.precision == "mixed-bf16" {
                     match &mut plans {
                         PreparedCudaArPlans::Dual(dual) => dual.use_bf16_projections(),
@@ -446,7 +468,7 @@ impl SemanticGenerator for CudaSemanticGenerator {
         } else {
             max_new_tokens
         };
-        let plans = self.cached_request(prompt, max_new_tokens)?;
+        let plans = self.cached_request(prompt.length(), max_new_tokens)?;
         let config = Self::dispatch_config(&self.options, self.config.kind, &self.checkpoint);
         let seed = self.seed.wrapping_add(self.chunk_index);
         let result = match plans.as_ref() {

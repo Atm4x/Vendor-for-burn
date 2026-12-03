@@ -19,7 +19,7 @@ use crate::{
     cuda_stream::{CudaArDevice, CudaBuffer, CudaScratchPool, CudaWorkspace},
     device_memory::DeviceMemoryBudget,
     trtx_budget_allocator::BudgetedTrtAllocator,
-    trtx_cache::{EngineIdentity, EngineRegistry},
+    trtx_cache::{CachedEngine, EngineIdentity, EngineRegistry},
     trtx_engine::{DeviceRegion, EngineError, EngineIoContract},
     weights::LoadedWeights,
 };
@@ -245,16 +245,10 @@ pub(crate) struct ResidentCudaAr {
     weights: Arc<BTreeMap<String, CudaBuffer>>,
 }
 
-pub(crate) fn prepare_resident_cuda_ar(
-    slot: &mut Option<ResidentCudaAr>,
-    registry: &EngineRegistry,
+fn ar_blueprints<'a>(
     config: &CachedArDispatchConfig<'_>,
-    plans: &[&ArStreamPlan],
-    checkpoint: &LoadedWeights,
-    device_ordinal: usize,
-    memory: &DeviceMemoryBudget,
-    scratch_pool: &CudaScratchPool,
-) -> Result<usize> {
+    plans: &[&'a ArStreamPlan],
+) -> Result<BTreeMap<String, (&'a TrtBlueprint, EngineIdentity)>> {
     let mut prepared = BTreeMap::new();
     for plan in plans {
         plan.validate()?;
@@ -279,7 +273,39 @@ pub(crate) fn prepare_resident_cuda_ar(
             prepared.entry(key).or_insert((network.as_ref(), identity));
         }
     }
+    Ok(prepared)
+}
 
+pub(crate) fn precompile_cuda_ar(
+    registry: &EngineRegistry,
+    config: &CachedArDispatchConfig<'_>,
+    plans: &[&ArStreamPlan],
+    device_ordinal: usize,
+    memory: &DeviceMemoryBudget,
+    scratch_pool: &CudaScratchPool,
+) -> Result<usize> {
+    let prepared = ar_blueprints(config, plans)?;
+    let build = || -> std::result::Result<_, EngineError> {
+        let compiler = ResidentTrtContexts::empty(device_ordinal, memory, scratch_pool)?;
+        for (network, identity) in prepared.values() {
+            compiler.compile(registry, config, network, identity, memory, scratch_pool)?;
+        }
+        Ok(prepared.len())
+    };
+    build().map_err(|error| FishError::Backend(format!("precompile TensorRT AR: {error:?}")))
+}
+
+pub(crate) fn prepare_resident_cuda_ar(
+    slot: &mut Option<ResidentCudaAr>,
+    registry: &EngineRegistry,
+    config: &CachedArDispatchConfig<'_>,
+    plans: &[&ArStreamPlan],
+    checkpoint: &LoadedWeights,
+    device_ordinal: usize,
+    memory: &DeviceMemoryBudget,
+    scratch_pool: &CudaScratchPool,
+) -> Result<usize> {
+    let prepared = ar_blueprints(config, plans)?;
     if let Some(current) = slot.as_ref() {
         if current.contexts.contexts.keys().eq(prepared.keys()) {
             return Ok(current.contexts.contexts.len());
@@ -335,6 +361,26 @@ pub(crate) fn prepare_resident_cuda_ar(
 }
 
 impl ResidentTrtContexts {
+    fn compile(
+        &self,
+        registry: &EngineRegistry,
+        config: &CachedArDispatchConfig<'_>,
+        network: &TrtBlueprint,
+        identity: &EngineIdentity,
+        memory: &DeviceMemoryBudget,
+        scratch_pool: &CudaScratchPool,
+    ) -> std::result::Result<Arc<CachedEngine>, EngineError> {
+        identity.validate_blueprint(network)?;
+        registry.get_or_build(identity, || {
+            crate::trtx_engine::build_serialized_blueprint_budgeted(
+                &self.logger,
+                network,
+                config.workspace_bytes,
+                Some(self.allocator(memory, scratch_pool)?),
+            )
+        })
+    }
+
     fn new(
         registry: &EngineRegistry,
         config: &CachedArDispatchConfig<'_>,
@@ -345,15 +391,7 @@ impl ResidentTrtContexts {
     ) -> std::result::Result<Self, EngineError> {
         let mut resident = Self::empty(device_ordinal, memory, scratch_pool)?;
         for (key, (network, identity)) in prepared {
-            identity.validate_blueprint(network)?;
-            let image = registry.get_or_build(&identity, || {
-                crate::trtx_engine::build_serialized_blueprint_budgeted(
-                    &resident.logger,
-                    network,
-                    config.workspace_bytes,
-                    Some(resident.allocator(memory, scratch_pool)?),
-                )
-            })?;
+            let image = resident.compile(registry, config, network, &identity, memory, scratch_pool)?;
             resident.insert_with_graph(
                 key,
                 image.bytes.as_ref(),
