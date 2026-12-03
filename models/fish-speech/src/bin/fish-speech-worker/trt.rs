@@ -3,7 +3,7 @@ use std::{fs::File, io, path::PathBuf};
 use cudarc::driver::{CudaContext, sys};
 use fish_speech_core::cpu_weighted_ar::SelectionMode;
 use fish_speech_vendor::{
-    cuda_model_runtime::{CudaFishModel, CudaRuntimeOptions},
+    cuda_model_runtime::{CudaRuntimeOptions, HybridTrtFishModel},
     model_runtime::LoadedFishArtifacts,
 };
 use native_worker_ipc::runtime::configure_native_libraries;
@@ -24,7 +24,7 @@ impl TrtLaunch {
         weights: LoadedFishArtifacts,
         ordinal: usize,
         seed: u64,
-    ) -> Result<CudaFishModel, String> {
+    ) -> Result<HybridTrtFishModel, String> {
         let libraries: Vec<_> = self
             .cuda_runtime
             .iter()
@@ -50,8 +50,12 @@ impl TrtLaunch {
         let mut hash = Sha256::new();
         io::copy(&mut file, &mut hash).map_err(|error| error.to_string())?;
         let version = format!("{:x}", hash.finalize());
+        let client = cubecl::Device::cuda(ordinal)
+            .map_err(|error| error.to_string())?
+            .client();
         weights
-            .into_cuda_model(
+            .into_hybrid_trt_model(
+                client,
                 CudaRuntimeOptions {
                     device_ordinal: ordinal,
                     engine_cache_dir: self.cache.clone(),
@@ -62,6 +66,7 @@ impl TrtLaunch {
                         .saturating_sub(256 * MIB)
                         .min(MAX_DEVICE_MEMORY_BYTES),
                     max_profiled_new_tokens: 2048,
+                    reusable_dual_ar: true,
                     gpu_identity: format!("{name}-sm{major}{minor}"),
                     tensorrt_version: version,
                     driver_version: driver.to_string(),

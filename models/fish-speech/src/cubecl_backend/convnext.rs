@@ -138,7 +138,7 @@ impl CubeClConvNextExecutor {
             )
         });
         let output = client.empty(output_len * 4);
-        retained.extend([weights.clone(), biases.clone(), output.clone()]);
+        retained.extend([weights.clone(), biases.clone()]);
         grouped_conv_kernel::launch(
             client,
             grid(output_len)?,

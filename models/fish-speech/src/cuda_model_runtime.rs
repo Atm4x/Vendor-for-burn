@@ -38,6 +38,7 @@ pub struct CudaRuntimeOptions {
     pub workspace_bytes: usize,
     pub device_memory_limit_bytes: usize,
     pub max_profiled_new_tokens: usize,
+    pub reusable_dual_ar: bool,
     pub gpu_identity: String,
     pub tensorrt_version: String,
     pub driver_version: String,
@@ -338,6 +339,7 @@ impl CudaSemanticGenerator {
         checkpoint: &'a LoadedWeights,
     ) -> CachedArDispatchConfig<'a> {
         CachedArDispatchConfig {
+            canonical_segments: options.reusable_dual_ar && kind == ModelKind::DualAr,
             model_sha256: &checkpoint.manifest().source_checkpoint_sha256,
             gpu_identity: &options.gpu_identity,
             tensorrt_version: &options.tensorrt_version,
@@ -392,9 +394,15 @@ impl CudaSemanticGenerator {
         }
         let config = &self.config;
         let weights = &self.checkpoint.manifest().tensors;
+        let reusable = self.options.reusable_dual_ar && config.kind == ModelKind::DualAr;
+        let key = if reusable { (0, 0) } else { (prompt_tokens, max_new_tokens) };
         self.prepared
-            .get_or_prepare(prompt_tokens, max_new_tokens, || {
-                let mut plans = PreparedCudaArPlans::new(config, prompt_tokens, max_new_tokens)?;
+            .get_or_prepare(key.0, key.1, || {
+                let mut plans = if reusable {
+                    PreparedCudaArPlans::Dual(PreparedDualArPlans::reusable(config)?)
+                } else {
+                    PreparedCudaArPlans::new(config, prompt_tokens, max_new_tokens)?
+                };
                 if self.options.precision == "mixed-bf16" {
                     match &mut plans {
                         PreparedCudaArPlans::Dual(dual) => dual.use_bf16_projections(),
@@ -479,6 +487,7 @@ impl SemanticGenerator for CudaSemanticGenerator {
                 &self.config,
                 prompt,
                 plans,
+                max_new_tokens,
                 &self.checkpoint,
                 self.options.device_ordinal,
                 self.memory.clone(),
@@ -558,6 +567,45 @@ impl LoadedFishArtifacts {
     }
 }
 
+#[cfg(feature = "cubecl-backend")]
+pub type HybridTrtFishModel =
+    FishModel<CudaSemanticGenerator, crate::cubecl_backend::CubeClFireflyAcousticDecoder>;
+
+#[cfg(feature = "cubecl-backend")]
+impl LoadedFishArtifacts {
+    pub fn into_hybrid_trt_model(
+        self,
+        client: cubecl::prelude::Client,
+        options: CudaRuntimeOptions,
+        seed: u64,
+        mode: SelectionMode,
+    ) -> Result<HybridTrtFishModel> {
+        let generator = CudaSemanticGenerator::new(
+            self.config.clone(),
+            self.semantic,
+            self.tokenizer.special_tokens(),
+            options,
+            seed,
+            mode,
+        )?;
+        let decoder = crate::cubecl_backend::CubeClFireflyAcousticDecoder::from_checkpoint(
+            client.clone(),
+            &self.firefly,
+        )?;
+        let encoder = crate::cubecl_backend::CubeClFireflyReferenceEncoder::new(
+            client,
+            Arc::new(self.firefly),
+        );
+        Ok(FishModel::from_backends(
+            self.config,
+            self.tokenizer,
+            generator,
+            decoder,
+            crate::model_runtime::ModelReferenceEncoder::CubeCl(Box::new(encoder)),
+        ))
+    }
+}
+
 impl CudaFishModel {
     pub fn open_cuda(
         paths: &ModelPaths,
@@ -582,6 +630,7 @@ mod tests {
             workspace_bytes: 1024,
             device_memory_limit_bytes: 16384,
             max_profiled_new_tokens: 4,
+            reusable_dual_ar: false,
             gpu_identity: "test-sm89".into(),
             tensorrt_version: "1.7-test".into(),
             driver_version: "test-driver".into(),

@@ -30,8 +30,8 @@ use crate::{
     },
     device_memory::DeviceMemoryBudget,
     dynamic_decode::{
-        KV_MASK, ROPE_COS, ROPE_SIN, decode_control_bytes, parameterize_slow_decode,
-        positioned_slow_decode,
+        KV_MASK, KV_PREFIX, LAST_TOKEN, ROPE_COS, ROPE_SIN, parameterize_slow, parameterize_slow_decode,
+        positioned_slow, positioned_slow_decode, slow_control_bytes, slow_rope_bytes,
     },
     trtx_cache::EngineRegistry,
     weights::LoadedWeights,
@@ -70,6 +70,7 @@ impl PreparedArGraph {
 
 pub struct PreparedDualArPlans {
     slow_prefill: PreparedArGraph,
+    prefill_tile: Option<usize>,
     slow_decode: BTreeMap<usize, PreparedArGraph>,
     slow_decode_profiles: ArProfileGroup,
     fast_decode: Vec<PreparedArGraph>,
@@ -80,6 +81,23 @@ pub struct PreparedDualArPlans {
 
 impl PreparedDualArPlans {
     pub fn new(config: &FishModelConfig, prompt_len: usize, max_new_tokens: usize) -> Result<Self> {
+        Self::build(config, prompt_len, max_new_tokens, None)
+    }
+
+    pub(crate) fn reusable(config: &FishModelConfig) -> Result<Self> {
+        let tile = (1..=64.min(config.max_seq_len))
+            .rev()
+            .find(|&frames| config.max_seq_len.is_multiple_of(frames))
+            .ok_or(FishError::InvalidShape("empty Slow prefill capacity"))?;
+        Self::build(config, 1, config.max_seq_len - 1, Some(tile))
+    }
+
+    fn build(
+        config: &FishModelConfig,
+        prompt_len: usize,
+        max_new_tokens: usize,
+        prefill_tile: Option<usize>,
+    ) -> Result<Self> {
         if config.kind != ModelKind::DualAr {
             return Err(FishError::Unsupported(
                 "CUDA DualAR plan requires DualAr model",
@@ -96,8 +114,16 @@ impl PreparedDualArPlans {
                 "CUDA DualAR profile exceeds sequence length",
             ));
         }
-        let slow_prefill = PreparedArGraph::from_graph(factory.slow_prefill(prompt_len)?)?;
-        let slow_decode_profiles = ArProfileGroup::new(Stage::SlowDecode, config.max_seq_len, 32)?;
+        let mut slow_prefill = PreparedArGraph::from_graph(match prefill_tile {
+            Some(tile) => factory.slow_prefill_tile(config.max_seq_len, tile)?,
+            None => factory.slow_prefill(prompt_len)?,
+        })?;
+        if let Some(tile) = prefill_tile {
+            parameterize_slow(&mut slow_prefill.plan, config.max_seq_len, tile, true, true)?;
+        }
+        let bucket_width = if prefill_tile.is_some() { config.max_seq_len } else { 32 };
+        let slow_decode_profiles =
+            ArProfileGroup::new(Stage::SlowDecode, config.max_seq_len, bucket_width)?;
         let mut slow_decode = BTreeMap::new();
         if max_new_tokens > 1 {
             let first_active = prompt_len + 1;
@@ -107,7 +133,11 @@ impl PreparedDualArPlans {
                     continue;
                 }
                 let mut profile = PreparedArGraph::from_graph(factory.slow_decode(bucket.max)?)?;
-                parameterize_slow_decode(&mut profile.plan, bucket.max)?;
+                if prefill_tile.is_some() {
+                    parameterize_slow(&mut profile.plan, bucket.max, 1, false, true)?;
+                } else {
+                    parameterize_slow_decode(&mut profile.plan, bucket.max)?;
+                }
                 slow_decode.insert(bucket.max, profile);
             }
         }
@@ -117,6 +147,7 @@ impl PreparedDualArPlans {
         Ok(Self {
             config: config.clone(),
             slow_prefill,
+            prefill_tile,
             slow_decode,
             slow_decode_profiles,
             fast_decode,
@@ -219,7 +250,7 @@ where
         graph: &PreparedArGraph,
         plan: &ArStreamPlan,
         tokens: &[u32],
-        decode_position: Option<(usize, usize)>,
+        coordinates: Option<(usize, usize, usize, usize)>,
     ) -> Result<SlowArForward<CudaBuffer>> {
         let input = self.tokens(plan, "tokens", tokens)?;
         let mut runtime = BTreeMap::new();
@@ -228,20 +259,28 @@ where
             "semantic_membership_lut".to_owned(),
             self.semantic_lut.clone(),
         );
-        if let Some((active_len, bucket_end)) = decode_position {
-            let (index, _) = self.plans.slow_decode_profiles.locate(1, active_len)?;
-            if self.plans.slow_decode_profiles.buckets[index].max != bucket_end {
-                return Err(FishError::InvalidShape(
-                    "dynamic Slow decode bucket mismatch",
-                ));
+        if let Some((position, frames, capacity, valid)) = coordinates {
+            let head_dim = self.plans.config.slow.head_dim();
+            let rope_base = self.plans.config.rope_base;
+            let (cos, sin, control_name, control) = if self.plans.prefill_tile.is_some() {
+                let (cos, sin) = slow_rope_bytes(position, frames, head_dim, rope_base)?;
+                let prefix = i32::try_from(position + frames)
+                    .map_err(|_| FishError::InvalidShape("Slow KV prefix exceeds i32"))?;
+                (cos, sin, KV_PREFIX, prefix.to_le_bytes().to_vec())
+            } else {
+                let (cos, sin, mask) = slow_control_bytes(position, frames, capacity, head_dim, rope_base)?;
+                (cos, sin, KV_MASK, mask)
+            };
+            if self.plans.prefill_tile.is_some() && std::ptr::eq(graph, &self.plans.slow_prefill) {
+                let ty = expected_runtime_input(plan, LAST_TOKEN)?;
+                let row = i32::try_from(valid - 1)
+                    .map_err(|_| FishError::InvalidShape("Slow prefill row exceeds i32"))?;
+                runtime.insert(
+                    LAST_TOKEN.into(),
+                    self.session.upload_runtime_input(&ty, &row.to_le_bytes())?,
+                );
             }
-            let (cos, sin, mask) = decode_control_bytes(
-                active_len,
-                bucket_end,
-                self.plans.config.slow.head_dim(),
-                self.plans.config.rope_base,
-            )?;
-            for (name, data) in [(ROPE_COS, cos), (ROPE_SIN, sin), (KV_MASK, mask)] {
+            for (name, data) in [(ROPE_COS, cos), (ROPE_SIN, sin), (control_name, control)] {
                 let ty = expected_runtime_input(&graph.plan, name)?;
                 runtime.insert(
                     name.to_owned(),
@@ -315,6 +354,22 @@ where
     type FastContext = CudaBuffer;
 
     fn slow_prefill(&mut self, prompt: &EncodedConversation) -> Result<SlowArForward<CudaBuffer>> {
+        if let Some(tile) = self.plans.prefill_tile {
+            let capacity = self.plans.config.max_seq_len;
+            let prefill = &self.plans.slow_prefill;
+            let mut last = None;
+            let mut tokens = vec![0; prompt.channels.len() * tile];
+            for start in (0..prompt.length()).step_by(tile) {
+                let valid = tile.min(prompt.length() - start);
+                tokens.fill(0);
+                for (target, channel) in tokens.chunks_exact_mut(tile).zip(&prompt.channels) {
+                    target[..valid].copy_from_slice(&channel[start..start + valid]);
+                }
+                let plan = positioned_slow(&prefill.plan, start, tile, valid, capacity)?;
+                last = Some(self.slow(prefill, &plan, &tokens, Some((start, tile, capacity, valid)))?);
+            }
+            return last.ok_or(FishError::InvalidShape("empty Slow prefill"));
+        }
         if prompt.length() != self.plans.prompt_len {
             return Err(FishError::InvalidShape(
                 "CUDA prompt differs from compiled profile",
@@ -353,7 +408,7 @@ where
             template,
             &plan,
             previous_column,
-            Some((active_len, bucket_end)),
+            Some((active_len - 1, 1, bucket_end, 1)),
         )
     }
 
@@ -577,6 +632,7 @@ fn validate_cuda_generation_request(
     model: &FishModelConfig,
     prompt: &EncodedConversation,
     plans: &PreparedDualArPlans,
+    max_new_tokens: usize,
     semantic_lut: &[i32],
     semantic_begin_id: u32,
     eos_id: u32,
@@ -586,15 +642,17 @@ fn validate_cuda_generation_request(
     params.validate()?;
     if model.kind != ModelKind::DualAr
         || &plans.config != model
-        || plans.prompt_len != prompt.length()
-        || plans.max_new_tokens == 0
+        || (plans.prefill_tile.is_none()
+            && (plans.prompt_len != prompt.length() || plans.max_new_tokens != max_new_tokens))
+        || max_new_tokens == 0
+        || prompt.length().checked_add(max_new_tokens).is_none_or(|end| end > model.max_seq_len)
         || prompt.channels.len() != model.num_codebooks + 1
         || prompt.channels[0].is_empty()
         || prompt
             .channels
             .iter()
-            .any(|channel| channel.len() != plans.prompt_len)
-        || prompt.vq_positions.len() != plans.prompt_len
+            .any(|channel| channel.len() != prompt.length())
+        || prompt.vq_positions.len() != prompt.length()
         || semantic_lut.len() != model.vocab_size
         || semantic_lut.iter().any(|&v| v != 0 && v != 1)
         || usize::try_from(eos_id)
@@ -622,6 +680,7 @@ pub(crate) fn generate_prepared_cuda_dual_ar(
     model: &FishModelConfig,
     prompt: &EncodedConversation,
     plans: &PreparedDualArPlans,
+    max_new_tokens: usize,
     checkpoint: &LoadedWeights,
     device_ordinal: usize,
     memory: DeviceMemoryBudget,
@@ -637,6 +696,7 @@ pub(crate) fn generate_prepared_cuda_dual_ar(
         model,
         prompt,
         plans,
+        max_new_tokens,
         semantic_lut,
         semantic_begin_id,
         eos_id,
@@ -663,7 +723,7 @@ pub(crate) fn generate_prepared_cuda_dual_ar(
                 model,
                 &mut backend,
                 prompt,
-                plans.max_new_tokens,
+                max_new_tokens,
                 semantic_begin_id,
                 eos_id,
                 params,
@@ -771,28 +831,29 @@ mod tests {
         let lut = vec![0i32; config.vocab_size];
         let params = SamplingParams::default();
         assert!(
-            validate_cuda_generation_request(&config, &prompt, &plans, &lut, 0, 1, params).is_ok()
+            validate_cuda_generation_request(&config, &prompt, &plans, plans.max_new_tokens, &lut, 0, 1, params).is_ok()
         );
         let mut wrong_config = config.clone();
         wrong_config.rope_base *= 2.0;
         assert!(
-            validate_cuda_generation_request(&wrong_config, &prompt, &plans, &lut, 0, 1, params)
+            validate_cuda_generation_request(&wrong_config, &prompt, &plans, plans.max_new_tokens, &lut, 0, 1, params)
                 .is_err()
         );
         let mut bad_prompt = prompt.clone();
         bad_prompt.channels[0].pop();
         assert!(
-            validate_cuda_generation_request(&config, &bad_prompt, &plans, &lut, 0, 1, params)
+            validate_cuda_generation_request(&config, &bad_prompt, &plans, plans.max_new_tokens, &lut, 0, 1, params)
                 .is_err()
         );
         assert!(
-            validate_cuda_generation_request(&config, &prompt, &plans, &[2], 0, 1, params).is_err()
+            validate_cuda_generation_request(&config, &prompt, &plans, plans.max_new_tokens, &[2], 0, 1, params).is_err()
         );
         assert!(
             validate_cuda_generation_request(
                 &config,
                 &prompt,
                 &plans,
+                plans.max_new_tokens,
                 &lut,
                 0,
                 config.vocab_size as u32,

@@ -312,7 +312,7 @@ pub struct FishModel<G, D = CpuFireflyDecoder> {
 }
 
 #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
-impl crate::cuda_model_runtime::CudaFishModel {
+impl<D: AcousticDecoder> FishModel<crate::cuda_model_runtime::CudaSemanticGenerator, D> {
     pub fn precompile(&mut self, request: &SynthesisRequest<'_>) -> Result<(usize, usize)> {
         let parts = self.parts.as_mut().ok_or(ModelRuntimeError::Closed)?;
         let mut planner = fish_speech_core::prompt::LongPromptPlanner::new(

@@ -225,7 +225,7 @@ pub fn validate_kv_copy_geometry(
     if geometry.rows == 0
         || geometry.frames == 0
         || geometry.row_bytes == 0
-        || geometry.row_bytes != geometry.source_pitch_bytes
+        || geometry.row_bytes > geometry.source_pitch_bytes
         || geometry.total_cache_bytes != dst_bytes
         || geometry.rows.checked_mul(geometry.source_pitch_bytes) != Some(src_bytes)
         || geometry

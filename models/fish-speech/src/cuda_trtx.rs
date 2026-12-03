@@ -12,7 +12,8 @@ use fish_speech_core::{
     graph_ir::TensorType,
     trtx_blueprint::{Binding, TrtBlueprint, TrtPrimitive},
 };
-use trtx::ExecutionContext;
+use sha2::{Digest, Sha256};
+use trtx::{ExecutionContext, runtime_cache::RuntimeCache};
 
 use crate::{
     ar_input_contract::{ArInputContract, collect_ar_weight_types},
@@ -162,6 +163,7 @@ where
 }
 
 pub struct CachedArDispatchConfig<'a> {
+    pub canonical_segments: bool,
     pub model_sha256: &'a str,
     pub gpu_identity: &'a str,
     pub tensorrt_version: &'a str,
@@ -226,6 +228,9 @@ pub(crate) struct ResidentTrtContexts {
     contexts: BTreeMap<String, ExecutionContext<'static>>,
     workspaces: Vec<CudaWorkspace>,
     engines: Vec<trtx::CudaEngine<'static>>,
+    jit_cache: Option<Arc<RuntimeCache>>,
+    jit_key: Option<String>,
+    jit_checkpointed: bool,
     runtime: trtx::Runtime<'static>,
     pub(crate) logger: Box<trtx::Logger>,
     pub(crate) stream: Arc<CudaStream>,
@@ -245,10 +250,39 @@ pub(crate) struct ResidentCudaAr {
     weights: Arc<BTreeMap<String, CudaBuffer>>,
 }
 
-fn ar_blueprints<'a>(
+fn canonical_segment(plan: &TrtBlueprint) -> TrtBlueprint {
+    let ids = plan
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| (step.result, Binding::Temp(index)))
+        .collect::<BTreeMap<_, _>>();
+    let mut canonical = plan.clone();
+    for (index, step) in canonical.steps.iter_mut().enumerate() {
+        step.name = format!("operand_{index}");
+        step.result = ids[&step.result];
+        for argument in &mut step.arguments {
+            *argument = ids[argument];
+        }
+    }
+    for output in &mut canonical.outputs {
+        *output = ids[output];
+    }
+    canonical
+}
+
+fn segment_blueprint(plan: &TrtBlueprint, config: &CachedArDispatchConfig<'_>) -> TrtBlueprint {
+    if config.canonical_segments {
+        canonical_segment(plan)
+    } else {
+        plan.clone()
+    }
+}
+
+fn ar_blueprints(
     config: &CachedArDispatchConfig<'_>,
-    plans: &[&'a ArStreamPlan],
-) -> Result<BTreeMap<String, (&'a TrtBlueprint, EngineIdentity)>> {
+    plans: &[&ArStreamPlan],
+) -> Result<BTreeMap<String, (TrtBlueprint, EngineIdentity)>> {
     let mut prepared = BTreeMap::new();
     for plan in plans {
         plan.validate()?;
@@ -256,8 +290,9 @@ fn ar_blueprints<'a>(
             let ArStreamPhase::Network(network) = phase else {
                 continue;
             };
+            let blueprint = segment_blueprint(network, config);
             let identity = EngineIdentity::for_blueprint(
-                network,
+                &blueprint,
                 config.model_sha256,
                 config.gpu_identity,
                 config.tensorrt_version,
@@ -270,7 +305,7 @@ fn ar_blueprints<'a>(
             let key = identity
                 .key()
                 .map_err(|_| FishError::InvalidShape("TensorRT AR engine key invalid"))?;
-            prepared.entry(key).or_insert((network.as_ref(), identity));
+            prepared.entry(key).or_insert((blueprint, identity));
         }
     }
     Ok(prepared)
@@ -384,14 +419,22 @@ impl ResidentTrtContexts {
     fn new(
         registry: &EngineRegistry,
         config: &CachedArDispatchConfig<'_>,
-        prepared: BTreeMap<String, (&TrtBlueprint, EngineIdentity)>,
+        prepared: BTreeMap<String, (TrtBlueprint, EngineIdentity)>,
         device_ordinal: usize,
         memory: &DeviceMemoryBudget,
         scratch_pool: &CudaScratchPool,
     ) -> std::result::Result<Self, EngineError> {
         let mut resident = Self::empty(device_ordinal, memory, scratch_pool)?;
+        let mut hash = Sha256::new();
+        hash.update(b"fish-speech-runtime-cache-v1");
+        for key in prepared.keys() {
+            hash.update(key.as_bytes());
+        }
+        let cache_key = format!("{:x}", hash.finalize());
+        let saved_kernels = registry.load_runtime_cache(&cache_key);
+        resident.jit_key = Some(cache_key);
         for (key, (network, identity)) in prepared {
-            let image = resident.compile(registry, config, network, &identity, memory, scratch_pool)?;
+            let image = resident.compile(registry, config, &network, &identity, memory, scratch_pool)?;
             resident.insert_with_graph(
                 key,
                 image.bytes.as_ref(),
@@ -401,6 +444,7 @@ impl ResidentTrtContexts {
                     .build_flags
                     .split(',')
                     .any(|flag| flag.trim() == "cuda-graph"),
+                saved_kernels.as_deref(),
             )?;
         }
         Ok(resident)
@@ -434,6 +478,9 @@ impl ResidentTrtContexts {
             contexts: BTreeMap::new(),
             workspaces: Vec::new(),
             engines: Vec::new(),
+            jit_cache: None,
+            jit_key: None,
+            jit_checkpointed: false,
             runtime,
             logger,
             stream: Arc::clone(&stream),
@@ -486,7 +533,7 @@ impl ResidentTrtContexts {
         memory: &DeviceMemoryBudget,
         scratch_pool: &CudaScratchPool,
     ) -> std::result::Result<(), EngineError> {
-        self.insert_with_graph(key, image, memory, scratch_pool, false)
+        self.insert_with_graph(key, image, memory, scratch_pool, false, None)
     }
 
     fn insert_with_graph(
@@ -496,6 +543,7 @@ impl ResidentTrtContexts {
         memory: &DeviceMemoryBudget,
         scratch_pool: &CudaScratchPool,
         capture: bool,
+        saved_kernels: Option<&[u8]>,
     ) -> std::result::Result<(), EngineError> {
         let trt_error = |e: trtx::Error| EngineError::TensorRt(e.to_string());
         let mut engine = self
@@ -503,14 +551,32 @@ impl ResidentTrtContexts {
             .deserialize_cuda_engine(image)
             .map_err(trt_error)?;
         let required = engine.device_memory_size_v2().map_err(trt_error)?;
-        let mut execution = if capture {
+        let mut execution = if capture || self.jit_key.is_some() {
             let mut options = engine.create_runtime_config().map_err(trt_error)?;
             options.set_execution_context_allocation_strategy(
                 trtx::ExecutionContextAllocationStrategy::kUSER_MANAGED,
             );
-            options
-                .set_cuda_graph_strategy(trtx::CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE)
-                .map_err(trt_error)?;
+            if capture {
+                options
+                    .set_cuda_graph_strategy(trtx::CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE)
+                    .map_err(trt_error)?;
+            }
+            if self.jit_key.is_some() {
+                let cache = match &self.jit_cache {
+                    Some(cache) => Arc::clone(cache),
+                    None => {
+                        let cache = Arc::new(options.create_runtime_cache().map_err(trt_error)?);
+                        if let Some(bytes) = saved_kernels {
+                            if let Err(error) = cache.deserialize(bytes) {
+                                eprintln!("Fish Speech TensorRT runtime cache: {error}");
+                            }
+                        }
+                        self.jit_cache = Some(Arc::clone(&cache));
+                        cache
+                    }
+                };
+                options.set_runtime_cache(cache).map_err(trt_error)?;
+            }
             engine.create_execution_context_with_config(std::rc::Rc::new(options))
         } else {
             engine.create_execution_context_user_managed()
@@ -588,8 +654,9 @@ pub(crate) fn with_resident_cuda_ar_session<T>(
                     let ArStreamPhase::Network(network) = phase else {
                         continue;
                     };
+                    let blueprint = segment_blueprint(network, &config);
                     let key = EngineIdentity::for_blueprint(
-                        network,
+                        &blueprint,
                         config.model_sha256,
                         config.gpu_identity,
                         config.tensorrt_version,
@@ -600,45 +667,46 @@ pub(crate) fn with_resident_cuda_ar_session<T>(
                     )
                     .and_then(|identity| identity.key())
                     .map_err(|_| EngineError::InvalidPlan("invalid resident blueprint".into()))?;
-                    let contract = EngineIoContract::from_blueprint(network)?;
+                    let contract = EngineIoContract::from_blueprint(&blueprint)?;
                     let mut bindings = Vec::new();
+                    let mut weight_addresses = Vec::new();
                     let execution = resident.contexts.get_mut(&key).ok_or_else(|| {
                         EngineError::InvalidPlan("missing prepared context".into())
                     })?;
-                    for step in &network.steps {
+                    for (step, operand) in network.steps.iter().zip(&blueprint.steps) {
                         match step.primitive {
                             TrtPrimitive::ConstantWeight => {
                                 let buffer = weights
                                     .get(&step.name)
-                                    .filter(|b| b.bytes() >= contract.inputs[&step.name])
+                                    .filter(|b| b.bytes() >= contract.inputs[&operand.name])
                                     .ok_or_else(|| {
                                         EngineError::InvalidBindings(step.name.clone())
                                     })?;
-                                unsafe {
-                                    execution.set_tensor_address(
-                                        &step.name,
-                                        buffer.address(&stream) as *mut _,
-                                    )
+                                let address = buffer.address(&stream) as *mut _;
+                                if config.canonical_segments {
+                                    weight_addresses.push((operand.name.clone(), address));
+                                } else {
+                                    unsafe { execution.set_tensor_address(&operand.name, address) }
+                                        .map_err(|e| EngineError::TensorRt(e.to_string()))?;
                                 }
-                                .map_err(|e| EngineError::TensorRt(e.to_string()))?;
                             }
                             TrtPrimitive::Input => bindings.push((
                                 step.result,
-                                step.name.clone(),
-                                contract.inputs[&step.name],
+                                operand.name.clone(),
+                                contract.inputs[&operand.name],
                             )),
                             _ => {}
                         }
                     }
-                    for &binding in &network.outputs {
-                        let name = crate::trtx_engine::output_tensor_name(binding);
+                    for (&binding, &operand) in network.outputs.iter().zip(&blueprint.outputs) {
+                        let name = crate::trtx_engine::output_tensor_name(operand);
                         bindings.push((binding, name.clone(), contract.outputs[&name]));
                     }
-                    segments.insert(Arc::as_ptr(network), (key, bindings));
+                    segments.insert(Arc::as_ptr(network), (key, bindings, weight_addresses));
                 }
             }
             let dispatch: ResidentArDispatch<'_> = Box::new(|plan, buffers, stream| {
-                let (key, bindings) =
+                let (key, bindings, weight_addresses) =
                     segments
                         .get(&std::ptr::from_ref(plan))
                         .ok_or(FishError::InvalidShape(
@@ -650,6 +718,11 @@ pub(crate) fn with_resident_cuda_ar_session<T>(
                     .ok_or(FishError::InvalidShape(
                         "TensorRT graph is not prepared for the resident session",
                     ))?;
+                for (name, address) in weight_addresses {
+                    unsafe { execution.set_tensor_address(name, *address) }.map_err(|_| {
+                        FishError::InvalidTransition("TensorRT weight binding failed")
+                    })?;
+                }
                 for (binding, name, bytes) in bindings {
                     let buffer = buffers
                         .get(binding)
@@ -688,6 +761,18 @@ pub(crate) fn with_resident_cuda_ar_session<T>(
         stream
             .synchronize()
             .map_err(|e| EngineError::TensorRt(e.to_string()))?;
+        if result.is_ok() && !resident.jit_checkpointed {
+            if let (Some(key), Some(cache)) = (&resident.jit_key, &resident.jit_cache) {
+                let saved = cache
+                    .serialize()
+                    .map_err(|error| EngineError::TensorRt(error.to_string()))
+                    .and_then(|bytes| registry.save_runtime_cache(key, bytes.as_ref()));
+                match saved {
+                    Ok(()) => resident.jit_checkpointed = true,
+                    Err(error) => eprintln!("Fish Speech TensorRT runtime cache: {error:?}"),
+                }
+            }
+        }
         result
     }));
     match batch {

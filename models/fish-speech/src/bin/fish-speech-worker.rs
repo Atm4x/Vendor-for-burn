@@ -50,7 +50,7 @@ impl Backend {
 enum Runtime {
     CubeCl(Box<CubeClFishModel>),
     #[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
-    Trt(Box<fish_speech_vendor::cuda_model_runtime::CudaFishModel>),
+    Trt(Box<fish_speech_vendor::cuda_model_runtime::HybridTrtFishModel>),
 }
 
 impl Runtime {

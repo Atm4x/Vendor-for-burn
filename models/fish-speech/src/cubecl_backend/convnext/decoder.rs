@@ -41,7 +41,11 @@ impl CubeClFireflyDecoder {
             let x = graph.nodes[node_id].output;
             extent(&[x.batch, x.channels, x.frames])
         };
-        let mut values: BTreeMap<usize, Handle> = BTreeMap::new();
+        let mut values: Vec<Option<Handle>> = vec![None; graph.nodes.len()];
+        let mut remaining_uses = vec![0usize; graph.nodes.len()];
+        for predecessor in graph.nodes.iter().flat_map(|node| &node.inputs) {
+            remaining_uses[*predecessor] += 1;
+        }
         let mut retained: Vec<Handle> = Vec::new();
         for (id, node) in graph.nodes.iter().enumerate() {
             if id == graph.input {
@@ -54,9 +58,8 @@ impl CubeClFireflyDecoder {
                     .inputs
                     .get(index)
                     .ok_or(FishError::InvalidShape("missing decoder predecessor"))?;
-                values
-                    .get(&predecessor)
-                    .cloned()
+                values[predecessor]
+                    .clone()
                     .ok_or(FishError::InvalidShape("unbound decoder predecessor"))
             };
             let param = |index: usize| -> Result<&[f32]> {
@@ -249,7 +252,6 @@ impl CubeClFireflyDecoder {
                         unsafe { BufferArg::from_raw_parts(accumulator.clone(), len) },
                         branches,
                     );
-                    retained.push(accumulator.clone());
                     for branch in 1..branches {
                         let out = client.empty(len * 4);
                         decoder_mean_add_kernel::launch(
@@ -261,7 +263,6 @@ impl CubeClFireflyDecoder {
                             unsafe { BufferArg::from_raw_parts(out.clone(), len) },
                             branches,
                         );
-                        retained.push(out.clone());
                         accumulator = out;
                     }
                     accumulator
@@ -288,11 +289,16 @@ impl CubeClFireflyDecoder {
                     ));
                 }
             };
-            retained.push(handle.clone());
-            values.insert(id, handle);
+            for &predecessor in &node.inputs {
+                remaining_uses[predecessor] -= 1;
+                if remaining_uses[predecessor] == 0 {
+                    values[predecessor] = None;
+                }
+            }
+            values[id] = Some(handle);
         }
-        let output = values
-            .remove(&graph.output)
+        let output = values[graph.output]
+            .take()
             .ok_or(FishError::InvalidShape("missing decoder output"))?;
         let bytes = client
             .read_one(output)
@@ -406,7 +412,7 @@ impl CubeClFireflyDecoder {
             conv.stride,
             conv.dilation,
         );
-        retained.extend([weight, bias, output.clone()]);
+        retained.extend([weight, bias]);
         Ok(output)
     }
 }

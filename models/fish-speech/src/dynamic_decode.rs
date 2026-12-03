@@ -9,6 +9,8 @@ use fish_speech_core::{
 pub const ROPE_COS: &str = "slow_dynamic_rope_cos";
 pub const ROPE_SIN: &str = "slow_dynamic_rope_sin";
 pub const KV_MASK: &str = "slow_dynamic_kv_mask";
+pub const KV_PREFIX: &str = "slow_dynamic_kv_prefix";
+pub const LAST_TOKEN: &str = "slow_dynamic_last_token";
 
 fn input(name: &str, result: Binding, shape: &[usize]) -> TrtStep {
     TrtStep {
@@ -21,8 +23,18 @@ fn input(name: &str, result: Binding, shape: &[usize]) -> TrtStep {
 }
 
 pub fn parameterize_slow_decode(plan: &mut ArStreamPlan, capacity: usize) -> Result<()> {
+    parameterize_slow(plan, capacity, 1, false, false)
+}
+
+pub fn parameterize_slow(
+    plan: &mut ArStreamPlan,
+    capacity: usize,
+    frames: usize,
+    select_last: bool,
+    fused_attention: bool,
+) -> Result<()> {
     plan.validate()?;
-    if capacity == 0 {
+    if capacity == 0 || frames == 0 || frames > capacity {
         return Err(FishError::InvalidShape("empty dynamic Slow decode bucket"));
     }
     let mut next_temp = plan
@@ -64,9 +76,9 @@ pub fn parameterize_slow_decode(plan: &mut ArStreamPlan, capacity: usize) -> Res
                         .shape
                         .get(3)
                         .ok_or(FishError::InvalidShape("RoPE head dimension missing"))?;
-                    if dim == 0 || dim % 2 != 0 || step.output_type.shape[2] != 1 {
+                    if dim == 0 || dim % 2 != 0 || step.output_type.shape[2] != frames {
                         return Err(FishError::InvalidShape(
-                            "dynamic RoPE requires single decode token",
+                            "dynamic RoPE query geometry mismatch",
                         ));
                     }
                     let (cos, sin) = if let Some((cos, sin, old_dim)) = rotary {
@@ -85,8 +97,8 @@ pub fn parameterize_slow_decode(plan: &mut ArStreamPlan, capacity: usize) -> Res
                         next_temp = next_temp
                             .checked_add(1)
                             .ok_or(FishError::InvalidShape("dynamic binding overflow"))?;
-                        built.push(input(ROPE_COS, cos, &[1, 1, 1, dim]));
-                        built.push(input(ROPE_SIN, sin, &[1, 1, 1, dim]));
+                        built.push(input(ROPE_COS, cos, &[1, 1, frames, dim]));
+                        built.push(input(ROPE_SIN, sin, &[1, 1, frames, dim]));
                         rotary = Some((cos, sin, dim));
                         (cos, sin)
                     };
@@ -104,13 +116,42 @@ pub fn parameterize_slow_decode(plan: &mut ArStreamPlan, capacity: usize) -> Res
                         next_temp = next_temp
                             .checked_add(1)
                             .ok_or(FishError::InvalidShape("dynamic binding overflow"))?;
-                        built.push(input(KV_MASK, binding, &[1, 1, 1, 1, capacity]));
+                        if fused_attention {
+                            built.push(TrtStep {
+                                name: KV_PREFIX.into(),
+                                primitive: TrtPrimitive::Input,
+                                arguments: Vec::new(),
+                                result: binding,
+                                output_type: TensorType::new(vec![1], ScalarType::I32, Layout::Plain),
+                            });
+                        } else {
+                            built.push(input(KV_MASK, binding, &[1, 1, 1, frames, capacity]));
+                        }
                         mask = Some(binding);
                         binding
                     };
-                    step.primitive = TrtPrimitive::GqaAttentionMasked { q_heads, kv_heads };
+                    step.primitive = if fused_attention {
+                        TrtPrimitive::GqaAttentionPrefix
+                    } else {
+                        TrtPrimitive::GqaAttentionMasked { q_heads, kv_heads }
+                    };
                     step.arguments.push(binding);
                     attentions += 1;
+                }
+                TrtPrimitive::SliceLastSequenceToken if select_last => {
+                    let result = Binding::Temp(next_temp);
+                    next_temp = next_temp
+                        .checked_add(1)
+                        .ok_or(FishError::InvalidShape("dynamic binding overflow"))?;
+                    built.push(TrtStep {
+                        name: LAST_TOKEN.into(),
+                        primitive: TrtPrimitive::Input,
+                        arguments: Vec::new(),
+                        result,
+                        output_type: TensorType::new(vec![1], ScalarType::I32, Layout::Plain),
+                    });
+                    step.primitive = TrtPrimitive::GatherSequenceToken;
+                    step.arguments.push(result);
                 }
                 TrtPrimitive::KvActivePrefix { active_len } if active_len != capacity => {
                     return Err(FishError::InvalidShape(
@@ -137,7 +178,20 @@ pub fn positioned_slow_decode(
     active_len: usize,
     bucket_end: usize,
 ) -> Result<ArStreamPlan> {
-    if active_len == 0 || active_len > bucket_end || bucket_end == 0 {
+    let position = active_len.checked_sub(1).ok_or(FishError::InvalidShape(
+        "Slow decode active length is zero",
+    ))?;
+    positioned_slow(template, position, 1, 1, bucket_end)
+}
+
+pub fn positioned_slow(
+    template: &ArStreamPlan,
+    position: usize,
+    frames: usize,
+    valid: usize,
+    capacity: usize,
+) -> Result<ArStreamPlan> {
+    if valid == 0 || valid > frames || position.checked_add(frames).is_none_or(|end| end > capacity) {
         return Err(FishError::InvalidShape(
             "Slow decode position outside compiled KV bucket",
         ));
@@ -154,7 +208,9 @@ pub fn positioned_slow_decode(
                         "Slow decode contains position-specialized TensorRT operators",
                     ));
                 }
-                TrtPrimitive::GqaAttentionMasked { .. } => masked_networks += 1,
+                TrtPrimitive::GqaAttentionMasked { .. } | TrtPrimitive::GqaAttentionPrefix => {
+                    masked_networks += 1;
+                }
                 _ => {}
             }
         }
@@ -164,25 +220,25 @@ pub fn positioned_slow_decode(
             "Slow decode has no runtime attention mask",
         ));
     }
-    let position = active_len - 1;
     let mut plan = template.clone();
     let mut barriers = 0;
     for phase in &mut plan.phases {
         if let ArStreamPhase::KvWrites(write) = phase {
             for transfer in [&mut write.key, &mut write.value] {
                 let geometry = &mut transfer.geometry;
-                if geometry.frames != 1
+                if geometry.frames != frames
                     || geometry.row_bytes == 0
                     || geometry.row_bytes != geometry.source_pitch_bytes
                 {
-                    return Err(FishError::InvalidShape("expected single-token KV write"));
+                    return Err(FishError::InvalidShape("unexpected Slow KV write geometry"));
                 }
-                let offset = geometry
-                    .row_bytes
+                let frame_bytes = geometry.source_pitch_bytes / frames;
+                let offset = frame_bytes
                     .checked_mul(position)
                     .ok_or(FishError::InvalidShape("KV write position overflow"))?;
+                let row_bytes = frame_bytes * valid;
                 if offset
-                    .checked_add(geometry.row_bytes)
+                    .checked_add(row_bytes)
                     .is_none_or(|end| end > geometry.destination_pitch_bytes)
                 {
                     return Err(FishError::InvalidShape(
@@ -190,6 +246,8 @@ pub fn positioned_slow_decode(
                     ));
                 }
                 geometry.position = position;
+                geometry.frames = valid;
+                geometry.row_bytes = row_bytes;
                 geometry.destination_offset_bytes = offset;
             }
             write.position = position;
@@ -209,25 +267,45 @@ pub fn decode_control_bytes(
     head_dim: usize,
     rope_base: f32,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    if active_len == 0 || active_len > bucket_end {
-        return Err(FishError::InvalidShape(
-            "invalid dynamic Slow decode attention mask",
-        ));
+    let position = active_len.checked_sub(1).ok_or(FishError::InvalidShape(
+        "Slow decode active length is zero",
+    ))?;
+    slow_control_bytes(position, 1, bucket_end, head_dim, rope_base)
+}
+
+pub fn slow_control_bytes(
+    position: usize,
+    frames: usize,
+    capacity: usize,
+    head_dim: usize,
+    rope_base: f32,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    if frames == 0 || position.checked_add(frames).is_none_or(|end| end > capacity) {
+        return Err(FishError::InvalidShape("invalid dynamic Slow attention geometry"));
     }
-    let rope = fish_rope_coefficients(active_len - 1, 1, head_dim, rope_base)?;
-    let as_bytes = |values: &[f32]| {
-        values
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect::<Vec<_>>()
-    };
-    let mut mask = vec![-1.0e9f32; bucket_end];
-    mask[..active_len].fill(0.0);
-    Ok((
-        as_bytes(&rope.cosine),
-        as_bytes(&rope.signed_sine),
-        as_bytes(&mask),
-    ))
+    let (cos, sin) = slow_rope_bytes(position, frames, head_dim, rope_base)?;
+    let mask_size = frames.checked_mul(capacity).ok_or(FishError::InvalidShape(
+        "Slow attention mask size overflow",
+    ))?;
+    let mut mask = vec![-1.0e9f32; mask_size];
+    for (offset, row) in mask.chunks_exact_mut(capacity).enumerate() {
+        row[..=position + offset].fill(0.0);
+    }
+    Ok((cos, sin, f32_bytes(&mask)))
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+}
+
+pub fn slow_rope_bytes(
+    position: usize,
+    frames: usize,
+    head_dim: usize,
+    rope_base: f32,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let rope = fish_rope_coefficients(position, frames, head_dim, rope_base)?;
+    Ok((f32_bytes(&rope.cosine), f32_bytes(&rope.signed_sine)))
 }
 
 #[cfg(test)]
@@ -237,6 +315,34 @@ mod tests {
         ar_rotary::fish_rope_coefficients, ar_stream_plan::ArStreamPlan, config::FishModelConfig,
         transformer_ir::TransformerIrFactory,
     };
+
+    #[test]
+    fn prefill_reuses_networks_and_leaves_the_next_real_decode_slot_free() {
+        let config = FishModelConfig::synthetic_dual_ar_fixture();
+        let tile = 4;
+        let capacity = config.max_seq_len;
+        let graph = TransformerIrFactory::new(&config)
+            .unwrap()
+            .slow_prefill_tile(capacity, tile)
+            .unwrap();
+        let mut template = ArStreamPlan::from_graph(&graph).unwrap();
+        parameterize_slow(&mut template, capacity, tile, true, true).unwrap();
+        let first = positioned_slow(&template, 0, tile, tile, capacity).unwrap();
+        let tail = positioned_slow(&template, tile, tile, 2, capacity).unwrap();
+        for (first, tail) in first.phases.iter().zip(tail.phases.iter()) {
+            match (first, tail) {
+                (ArStreamPhase::Network(a), ArStreamPhase::Network(b)) => {
+                    assert!(std::sync::Arc::ptr_eq(a, b));
+                }
+                (ArStreamPhase::KvWrites(a), ArStreamPhase::KvWrites(b)) => {
+                    assert_eq!(a.position + a.key.geometry.frames, b.position);
+                    assert_eq!(b.position + b.key.geometry.frames, 6);
+                    assert_eq!(b.key.geometry.row_bytes * 2, b.key.geometry.source_pitch_bytes);
+                }
+                _ => panic!("template changed its stream schedule"),
+            }
+        }
+    }
 
     #[test]
     fn bucket_graph_is_constant_across_distinct_logical_positions() {

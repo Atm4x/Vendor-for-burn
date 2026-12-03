@@ -106,7 +106,7 @@ pub(crate) struct CubeClFireflyReferenceEncoder {
     client: Client,
     checkpoint: Arc<LoadedWeights>,
     loader: crate::reference_loader::ReferenceAudioLoader,
-    prepared: Option<(usize, usize, CubeClPreparedFireflyEncoder)>,
+    prepared: Option<CubeClPreparedFireflyEncoder>,
 }
 
 impl CubeClFireflyReferenceEncoder {
@@ -124,7 +124,6 @@ impl CubeClFireflyReferenceEncoder {
         loader: crate::reference_loader::ReferenceAudioLoader,
     ) {
         self.loader = loader;
-        self.prepared = None;
     }
 
     pub(crate) fn encode_reference_bytes(
@@ -133,27 +132,26 @@ impl CubeClFireflyReferenceEncoder {
     ) -> crate::reference_loader::Result<Vec<Vec<u32>>> {
         use crate::reference_loader::ReferenceLoadError;
         let pcm = self.loader.load_bytes(audio)?.pcm;
-        if self
-            .prepared
-            .as_ref()
-            .is_none_or(|(samples, _, _)| *samples != pcm.len())
-        {
-            let graph = FireflyGraph::reference_encode(1, pcm.len())?;
-            let valid = graph.valid_frames;
+        let graph = FireflyGraph::reference_encode(1, pcm.len())?;
+        let valid = graph.valid_frames;
+        if self.prepared.is_none() {
             let weights = self
                 .checkpoint
                 .firefly_cpu_weights(&graph)
                 .map_err(|error| {
                     FishError::Backend(format!("CubeCL Firefly encoder weights: {error}"))
                 })?;
-            let encoder = CubeClPreparedFireflyEncoder::new(self.client.clone(), graph, weights)?;
-            self.prepared = Some((pcm.len(), valid, encoder));
+            self.prepared = Some(CubeClPreparedFireflyEncoder::new(
+                self.client.clone(),
+                graph.clone(),
+                weights,
+            )?);
         }
-        let (_, valid, encoder) = self.prepared.as_ref().expect("reference encoder prepared");
-        let encoded = encoder.encode_mono_pcm(&pcm)?;
+        let encoder = self.prepared.as_ref().expect("reference encoder prepared");
+        let encoded = encoder.encode_mono_pcm_for_graph(&pcm, &graph)?;
         let stride = encoded.len() / FIREFLY_GROUPS;
         let codebook_size = FIREFLY_LEVELS.iter().product::<usize>() as i32;
-        if stride < *valid
+        if stride < valid
             || stride == 0
             || encoded.len() % FIREFLY_GROUPS != 0
             || encoded.iter().any(|&id| !(0..codebook_size).contains(&id))
@@ -164,7 +162,7 @@ impl CubeClFireflyReferenceEncoder {
         }
         Ok(encoded
             .chunks_exact(stride)
-            .map(|row| row[..*valid].iter().map(|&id| id as u32).collect())
+            .map(|row| row[..valid].iter().map(|&id| id as u32).collect())
             .collect())
     }
 }

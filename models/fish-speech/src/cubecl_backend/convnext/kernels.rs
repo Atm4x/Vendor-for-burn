@@ -8,8 +8,8 @@ pub(super) fn grouped_conv_kernel(
     output: &mut [f32],
     #[comptime] in_channels: usize,
     #[comptime] out_channels: usize,
-    #[comptime] in_frames: usize,
-    #[comptime] out_frames: usize,
+    in_frames: usize,
+    out_frames: usize,
     #[comptime] kernel: usize,
     #[comptime] stride: usize,
     #[comptime] dilation: usize,
@@ -49,7 +49,7 @@ pub(super) fn layer_norm_kernel(
     epsilon: &[f32],
     output: &mut [f32],
     #[comptime] channels: usize,
-    #[comptime] frames: usize,
+    frames: usize,
 ) {
     if ABSOLUTE_POS < output.len() / channels {
         let t = ABSOLUTE_POS % frames;
@@ -81,7 +81,7 @@ pub(super) fn linear_channels_kernel(
     output: &mut [f32],
     #[comptime] in_channels: usize,
     #[comptime] out_channels: usize,
-    #[comptime] frames: usize,
+    frames: usize,
 ) {
     if ABSOLUTE_POS < output.len() {
         let t = ABSOLUTE_POS % frames;
@@ -123,7 +123,7 @@ pub(super) fn layer_scale_residual_kernel(
     gamma: &[f32],
     output: &mut [f32],
     #[comptime] channels: usize,
-    #[comptime] frames: usize,
+    frames: usize,
 ) {
     if ABSOLUTE_POS < output.len() {
         let ch = (ABSOLUTE_POS / frames) % channels;
@@ -137,7 +137,7 @@ pub(super) fn channel_scale_kernel(
     gamma: &[f32],
     output: &mut [f32],
     #[comptime] channels: usize,
-    #[comptime] frames: usize,
+    frames: usize,
 ) {
     if ABSOLUTE_POS < output.len() {
         let channel = (ABSOLUTE_POS / frames) % channels;
@@ -156,8 +156,8 @@ pub(super) fn add_tensor_kernel(left: &[f32], right: &[f32], output: &mut [f32])
 pub(super) fn temporal_mask_kernel(
     input: &[f32],
     output: &mut [f32],
-    #[comptime] frames: usize,
-    #[comptime] valid_frames: usize,
+    frames: usize,
+    valid_frames: usize,
 ) {
     if ABSOLUTE_POS < output.len() {
         let frame = ABSOLUTE_POS % frames;

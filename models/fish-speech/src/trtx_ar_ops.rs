@@ -202,9 +202,9 @@ pub(crate) fn lower_rotary_coefficients<'network>(
     let dims = require_dimensions(network, input, 4, DataType::kFLOAT)?;
     let cos = require_dimensions(network, cosine, 4, DataType::kFLOAT)?;
     let sin = require_dimensions(network, signed_sine, 4, DataType::kFLOAT)?;
-    if dims[2] != 1 || dims[3] <= 0 || dims[3] % 2 != 0 || cos != [1, 1, 1, dims[3]] || sin != cos {
+    if dims[2] <= 0 || dims[3] <= 0 || dims[3] % 2 != 0 || cos != [1, 1, dims[2], dims[3]] || sin != cos {
         return Err(LoweringError::InvalidBlueprint(
-            "runtime RoPE requires FP32 [B,H,1,D] and matching [1,1,1,D] coefficients".into(),
+            "runtime RoPE requires FP32 [B,H,T,D] and matching [1,1,T,D] coefficients".into(),
         ));
     }
     let partners = (0..dims[3])
@@ -430,7 +430,6 @@ fn lower_gqa_attention_impl<'network>(
         || q[1] != query_heads as i64
         || k[1] != kv_heads as i64
         || position.is_some_and(|start| start.checked_add(q[2] as usize) != Some(k[2] as usize))
-        || (prefix_mask.is_some() && q[2] != 1)
     {
         return Err(LoweringError::InvalidBlueprint(
             "GQA expects right-aligned FP32 Q and BF16 active-prefix K/V".into(),
@@ -438,7 +437,7 @@ fn lower_gqa_attention_impl<'network>(
     }
     if let Some(mask) = prefix_mask {
         let dims = require_dimensions(network, mask, 5, DataType::kFLOAT)?;
-        if dims != [1, 1, 1, 1, k[2]] {
+        if dims != [1, 1, 1, q[2], k[2]] {
             return Err(LoweringError::InvalidBlueprint(
                 "dynamic GQA prefix mask shape mismatch".into(),
             ));
@@ -563,4 +562,60 @@ fn lower_gqa_attention_impl<'network>(
         ));
     }
     Ok(result)
+}
+
+pub(crate) fn lower_gqa_attention_prefix<'network>(
+    network: &mut NetworkDefinition<'network>,
+    query: &Tensor<'network>,
+    keys: &Tensor<'network>,
+    values: &Tensor<'network>,
+    prefix: &Tensor<'network>,
+) -> Result<Tensor<'network>, LoweringError> {
+    let q = require_dimensions(network, query, 4, DataType::kFLOAT)?;
+    let scale = (q[3] as f32).sqrt().recip();
+    let scale = network
+        .add_small_constant_copied(
+            &[1, 1, 1, 1],
+            &scale.to_le_bytes(),
+            DataType::kFLOAT,
+            None,
+        )
+        .map_err(trt)?
+        .output(network, 0)
+        .map_err(trt)?;
+    let scaled = network
+        .add_elementwise(query, &scale, ElementWiseOperation::kPROD)
+        .map_err(trt)?
+        .output(network, 0)
+        .map_err(trt)?;
+    let query = network
+        .add_cast(&scaled, DataType::kBF16)
+        .map_err(trt)?
+        .output(network, 0)
+        .map_err(trt)?;
+    let causal = if q[2] == 1 {
+        trtx_sys::CausalMaskKind::kNONE
+    } else {
+        trtx_sys::CausalMaskKind::kLOWER_RIGHT
+    };
+    let mut attention = network
+        .add_attention_v2(
+            &query,
+            keys,
+            values,
+            trtx_sys::AttentionNormalizationOp::kSOFTMAX,
+            causal,
+        )
+        .map_err(trt)?;
+    attention.set_key_value_lengths(network, prefix).map_err(trt)?;
+    let output = attention.output(network, 0).map_err(trt)?;
+    let float = network
+        .add_cast(&output, DataType::kFLOAT)
+        .map_err(trt)?
+        .output(network, 0)
+        .map_err(trt)?;
+    let mut restore = network.add_shuffle(&float).map_err(trt)?;
+    restore.set_first_transpose(network, &[0, 2, 1, 3]).map_err(trt)?;
+    restore.set_reshape_dimensions(network, &[q[0], q[2], q[1] * q[3]]).map_err(trt)?;
+    restore.output(network, 0).map_err(trt)
 }
