@@ -17,7 +17,7 @@ use fish_speech_core::{
 };
 
 use crate::{
-    device_memory::{DeviceMemoryBudget, DeviceMemoryLease, DeviceMemoryUsage},
+    device_memory::{DeviceMemoryBudget, DeviceMemoryError, DeviceMemoryLease, DeviceMemoryUsage},
     scratch_pool::BoundedScratchPool,
 };
 
@@ -118,8 +118,18 @@ impl CudaWorkspace {
         memory: &DeviceMemoryBudget,
         bytes: usize,
     ) -> Result<Self> {
-        let reservation = memory.reserve(bytes).map_err(|_| {
-            FishError::InvalidTransition("TensorRT context memory budget exhausted")
+        let reservation = memory.reserve(bytes).map_err(|error| match error {
+            DeviceMemoryError::InvalidSize => FishError::InvalidShape("empty TensorRT context allocation"),
+            DeviceMemoryError::Exhausted => {
+                let usage = memory.usage();
+                let mib = |bytes| bytes as f64 / (1 << 20) as f64;
+                FishError::Backend(format!(
+                    "TensorRT context memory budget exhausted: requested {:.1} MiB, allocated {:.1} MiB, limit {:.1} MiB",
+                    mib(bytes),
+                    mib(usage.allocated_bytes),
+                    mib(usage.limit_bytes),
+                ))
+            }
         })?;
         let data = unsafe { stream.alloc::<u8>(bytes) }.map_err(cuda_error)?;
         Ok(Self {
