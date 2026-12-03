@@ -311,6 +311,32 @@ pub struct FishModel<G, D = CpuFireflyDecoder> {
     parts: Option<FishModelParts<G, D>>,
 }
 
+#[cfg(all(feature = "cuda-driver", feature = "tensorrt-api"))]
+impl crate::cuda_model_runtime::CudaFishModel {
+    pub fn precompile(&mut self, request: &SynthesisRequest<'_>) -> Result<(usize, usize)> {
+        let parts = self.parts.as_mut().ok_or(ModelRuntimeError::Closed)?;
+        let mut planner = fish_speech_core::prompt::LongPromptPlanner::new(
+            &parts.tokenizer,
+            &parts.special,
+            parts.config.num_codebooks,
+            request.text,
+            request.iterative_prompt,
+            request.chunk_length,
+            request.max_context_length,
+            request.references,
+        )?;
+        if planner.total_chunks() != 1 {
+            return Err(ModelRuntimeError::Invalid("TensorRT precompile requires one text segment".into()));
+        }
+        let prompt = planner
+            .begin_next_chunk()?
+            .ok_or(ModelRuntimeError::Invalid("no text segment to precompile".into()))?;
+        let prompt_tokens = prompt.encoded.length();
+        let engines = parts.generator.precompile_request(prompt_tokens, request.max_new_tokens)?;
+        Ok((prompt_tokens, engines))
+    }
+}
+
 pub type CpuFishModel = FishModel<CpuSemanticGenerator>;
 
 #[cfg(feature = "cubecl-backend")]

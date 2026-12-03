@@ -14,6 +14,7 @@ use crate::trtx_engine::EngineError;
 const CACHE_FORMAT: &[u8; 12] = b"FISHTRTX0002";
 const HEADER_LEN: usize = CACHE_FORMAT.len() + 32 + 8 + 32;
 const MAX_ENGINE_BYTES: usize = 16 * 1024 * 1024 * 1024;
+const MAX_DISK_CACHE_BYTES: u64 = 2 << 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineIdentity {
@@ -178,7 +179,7 @@ impl EngineRegistry {
                         "serialized TensorRT engine is empty or exceeds cache budget".into(),
                     ));
                 }
-                store_atomic(&destination, &key, &bytes)?;
+                persist_engine(&destination, &key, &bytes, MAX_DISK_CACHE_BYTES)?;
                 bytes
             }
         };
@@ -389,6 +390,45 @@ fn hex_sha256(text: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
+fn persist_engine(path: &Path, key: &str, engine: &[u8], limit: u64) -> Result<(), EngineError> {
+    let bytes = (HEADER_LEN + engine.len()) as u64;
+    if bytes > limit {
+        return Ok(());
+    }
+    let directory = path.parent().expect("cache files have a parent");
+    let reserve = || -> std::io::Result<_> {
+        let lock = OpenOptions::new().write(true).create(true).truncate(false)
+            .open(directory.join(".engine-cache.lock"))?;
+        lock.lock()?;
+        let mut entries = Vec::new();
+        let mut total = bytes;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let existing = entry.path();
+            if existing == path || existing.extension().and_then(|ext| ext.to_str()) != Some("rtxplan")
+                || !existing.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| hex_sha256(stem).is_some())
+                || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            let metadata = entry.metadata()?;
+            total = total.saturating_add(metadata.len());
+            entries.push((metadata.modified()?, existing, metadata.len()));
+        }
+        entries.sort_unstable();
+        for (_, existing, length) in entries {
+            if total <= limit {
+                break;
+            }
+            fs::remove_file(existing)?;
+            total -= length;
+        }
+        Ok(lock)
+    };
+    let _lock = reserve().map_err(|error| EngineError::TensorRt(format!("engine disk cache: {error}")))?;
+    store_atomic(path, key, engine)
+}
+
 fn store_atomic(path: &Path, key: &str, engine: &[u8]) -> Result<(), EngineError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -471,6 +511,27 @@ mod tests {
     }
 
     static NEXT_TEST: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn disk_cache_evicts_only_engine_files_over_its_budget() {
+        let directory = std::env::temp_dir().join(format!(
+            "fish-engine-disk-{}-{}",
+            std::process::id(),
+            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let unrelated = directory.join("local.rtxplan");
+        fs::write(&unrelated, b"local").unwrap();
+        let first = "01".repeat(32);
+        let second = "02".repeat(32);
+        let limit = (HEADER_LEN + 4) as u64;
+        persist_engine(&directory.join(format!("{first}.rtxplan")), &first, &[1, 2, 3, 4], limit).unwrap();
+        persist_engine(&directory.join(format!("{second}.rtxplan")), &second, &[5, 6, 7, 8], limit).unwrap();
+        assert!(!directory.join(format!("{first}.rtxplan")).exists());
+        assert!(directory.join(format!("{second}.rtxplan")).exists());
+        assert_eq!(fs::read(unrelated).unwrap(), b"local");
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn corrupt_entry_is_rebuilt_and_key_includes_device_profile_and_model() {

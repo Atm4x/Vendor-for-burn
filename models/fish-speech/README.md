@@ -1,5 +1,16 @@
 # Fish Speech offline dependencies
 
+## TensorRT precompilation
+
+Pass a persistent local directory with `--trt-cache-dir`. After `load`, send
+`precompile` with the same version-1 payload as `infer`, including the text,
+reference WAV snapshot, transcript and token limit. It encodes the reference,
+compiles the matching autoregressive engine profiles and returns the prompt
+token and engine counts. It does not generate speech or instantiate the AR
+execution contexts. Normal warmup and inference reuse matching cached engines.
+The output decoder compiles profiles on demand from the generated audio codes.
+The cache keeps up to 2 GiB of engine files.
+
 ## Windows worker 1.0.1
 
 On CUDA, WGPU and TensorRT, pass `--gpu-id pci:0000:01:00.0` or a session-local Windows `luid:` selector. The shared GPU resolver maps physical identity to a direct CubeCL device or CUDA driver ordinal. WGPU remains pinned to Vulkan. The existing `--gpu-index` remains supported when no physical selector is passed; the two flags are mutually exclusive. Missing or ambiguous physical matches fail startup before model weights are loaded.
