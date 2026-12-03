@@ -87,7 +87,7 @@ impl CudaFastSampler {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn enqueue(
+    pub fn enqueue_with_histories(
         &self,
         stream: &Arc<CudaStream>,
         logits: &CudaBuffer,
@@ -99,10 +99,16 @@ impl CudaFastSampler {
         result_token: &CudaBuffer,
         result_column: &CudaBuffer,
     ) -> Result<()> {
-        self.enqueue_slice(
+        let history_index = codebook_index
+            .checked_sub(1)
+            .ok_or(FishError::InvalidShape(
+                "CUDA DualAR Fast sampling starts at codebook one",
+            ))?;
+        self.enqueue_inner(
             stream,
             logits,
             history_mask,
+            history_index,
             vocabulary,
             0,
             params,
@@ -127,10 +133,42 @@ impl CudaFastSampler {
         result_token: &CudaBuffer,
         result_column: &CudaBuffer,
     ) -> Result<()> {
+        self.enqueue_inner(
+            stream,
+            logits,
+            history_mask,
+            0,
+            vocabulary,
+            logits_offset,
+            params,
+            seed,
+            codebook_index,
+            result_token,
+            result_column,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_inner(
+        &self,
+        stream: &Arc<CudaStream>,
+        logits: &CudaBuffer,
+        history_mask: &CudaBuffer,
+        history_index: usize,
+        vocabulary: usize,
+        logits_offset: usize,
+        params: SamplingParams,
+        seed: u64,
+        codebook_index: usize,
+        result_token: &CudaBuffer,
+        result_column: &CudaBuffer,
+    ) -> Result<()> {
         params.validate()?;
         let (padded, shared_bytes) = sampler_geometry(vocabulary)?;
         check_logits_slice(logits.bytes(), vocabulary, logits_offset)?;
-        if history_mask.bytes() != vocabulary * 4
+        let mask_bytes = vocabulary.div_ceil(32) * 4;
+        if history_mask.bytes() % mask_bytes != 0
+            || history_index >= history_mask.bytes() / mask_bytes
             || result_token.bytes() != 4
             || result_column.bytes() < (codebook_index + 1) * 4
         {
@@ -139,7 +177,7 @@ impl CudaFastSampler {
             ));
         }
         let logits_ptr = logits.address(stream);
-        let history_ptr = history_mask.address(stream);
+        let history_ptr = history_mask.address(stream) + (history_index * mask_bytes) as u64;
         let token_ptr = result_token.address(stream);
         let column_ptr = result_column.address(stream);
         let vocabulary = i32::try_from(vocabulary)
@@ -187,19 +225,37 @@ where
         &Arc<CudaStream>,
     ) -> Result<()>,
 {
+    upload_history_masks(session, vocabulary, std::iter::once(history))
+}
+
+pub fn upload_history_masks<'a, F>(
+    session: &mut WeightedCudaArSession<F>,
+    vocabulary: usize,
+    histories: impl IntoIterator<Item = &'a [usize]>,
+) -> Result<CudaBuffer>
+where
+    F: FnMut(
+        &TrtBlueprint,
+        &std::collections::BTreeMap<Binding, CudaBuffer>,
+        &Arc<CudaStream>,
+    ) -> Result<()>,
+{
     sampler_geometry(vocabulary)?;
-    let mut mask = vec![0i32; vocabulary];
-    for &token in history {
-        let cell = mask.get_mut(token).ok_or(FishError::InvalidShape(
-            "CUDA Fast sampler history index exceeds codebook",
-        ))?;
-        *cell = 1;
+    let words = vocabulary.div_ceil(32);
+    let mut masks = Vec::<u32>::new();
+    for history in histories {
+        let start = masks.len();
+        masks.resize(start + words, 0);
+        for &token in history {
+            if token >= vocabulary {
+                return Err(FishError::InvalidShape(
+                    "CUDA Fast sampler history index exceeds codebook",
+                ));
+            }
+            masks[start + token / 32] |= 1 << (token % 32);
+        }
     }
-    let mut bytes = Vec::with_capacity(vocabulary * 4);
-    for entry in mask {
-        bytes.extend_from_slice(&entry.to_le_bytes());
-    }
-    session.upload_runtime_input(&token_type(vocabulary), &bytes)
+    session.upload_runtime_input(&token_type(masks.len()), bytemuck::cast_slice(&masks))
 }
 
 pub fn allocate_token<F>(session: &mut WeightedCudaArSession<F>) -> Result<CudaBuffer>

@@ -14,6 +14,16 @@ pub struct SlowArForward<C> {
     pub fast_context: C,
 }
 
+pub struct DualArStep<'a, C> {
+    pub slow: SlowArForward<C>,
+    pub semantic_history: &'a [usize],
+    pub acoustic_histories: &'a [Vec<usize>],
+    pub params: SamplingParams,
+    pub semantic_begin_id: u32,
+    pub eos_id: u32,
+    pub codebook_size: usize,
+}
+
 /// Executes the original DualAR ordering, independent of CPU or TensorRT tensor ownership.
 /// The backend owns KV caches for the duration of one request.
 pub trait DualArBackend {
@@ -47,6 +57,41 @@ pub trait DualArBackend {
     fn reset_fast(&mut self) -> Result<()>;
     fn prime_fast(&mut self, context: Self::FastContext) -> Result<()>;
     fn decode_fast(&mut self, codebook_index: usize, previous_code: u32) -> Result<Vec<f32>>;
+
+    fn sample_column(
+        &mut self,
+        step: DualArStep<'_, Self::FastContext>,
+        sample: &mut dyn FnMut(&[f32], &[usize], SamplingParams) -> Result<u32>,
+        on_codebook: &mut dyn FnMut(usize) -> Result<()>,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<(u32, Vec<u32>)> {
+        let (semantic, eos) = self.sample_semantic(
+            &step.slow.logits,
+            step.semantic_history,
+            step.params,
+            step.eos_id,
+            sample,
+        )?;
+        if eos != (semantic == step.eos_id) {
+            return Err(FishError::InvalidSampling(
+                "semantic EOS flag disagrees with token",
+            ));
+        }
+        self.reset_fast()?;
+        self.prime_fast(step.slow.fast_context)?;
+        on_codebook(0)?;
+        let initial = initial_acoustic_code(semantic, step.semantic_begin_id, step.codebook_size)?;
+        let acoustics = self.sample_fast_codes(
+            initial,
+            step.codebook_size,
+            step.acoustic_histories,
+            step.params,
+            sample,
+            on_codebook,
+            is_cancelled,
+        )?;
+        Ok((semantic, acoustics))
+    }
 
     fn sample_fast_codes(
         &mut self,
@@ -153,22 +198,6 @@ where
                 .map(|&token| token as usize)
                 .collect()
         };
-        let (semantic, eos_on_device) =
-            backend.sample_semantic(&slow.logits, &history, params, eos_id, sample)?;
-        if eos_on_device != (semantic == eos_id) {
-            return Err(FishError::InvalidSampling(
-                "semantic EOS flag disagrees with token",
-            ));
-        }
-        session.begin_semantic_step()?;
-        backend.reset_fast()?;
-        trace.fast_resets += 1;
-        backend.prime_fast(slow.fast_context)?;
-        if session.next_fast_codebook()? != 0 {
-            return Err(FishError::InvalidTransition("Fast AR step zero mismatch"));
-        }
-        trace.fast_active_lengths.push(1);
-        let initial = initial_acoustic_code(semantic, semantic_begin_id, config.codebook_size)?;
         let mut histories = Vec::with_capacity(config.num_codebooks.saturating_sub(1));
         for index in 1..config.num_codebooks {
             let history = if result[0].is_empty() {
@@ -182,15 +211,24 @@ where
             };
             histories.push(history);
         }
-        let acoustics = backend.sample_fast_codes(
-            initial,
-            config.codebook_size,
-            &histories,
-            params,
+        session.begin_semantic_step()?;
+        let (semantic, acoustics) = backend.sample_column(
+            DualArStep {
+                slow,
+                semantic_history: &history,
+                acoustic_histories: &histories,
+                params,
+                semantic_begin_id,
+                eos_id,
+                codebook_size: config.codebook_size,
+            },
             sample,
             &mut |index| {
                 if session.next_fast_codebook()? != index {
                     return Err(FishError::InvalidTransition("Fast AR step mismatch"));
+                }
+                if index == 0 {
+                    trace.fast_resets += 1;
                 }
                 trace.fast_active_lengths.push(index + 1);
                 Ok(())

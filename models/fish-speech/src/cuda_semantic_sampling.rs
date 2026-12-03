@@ -22,6 +22,22 @@ pub struct CudaSemanticSampler {
     tiles: CudaFunction,
 }
 
+pub(crate) struct DualSemanticColumn<'a> {
+    pub column: &'a CudaBuffer,
+    pub first_acoustic: &'a CudaBuffer,
+    pub acoustic_count: usize,
+    pub semantic_begin: u32,
+    pub codebook_size: usize,
+}
+
+struct SemanticOutput {
+    result: u64,
+    column: u64,
+    first_acoustic: u64,
+    semantic_begin: i32,
+    codebook_size: i32,
+}
+
 impl CudaSemanticSampler {
     pub fn new(context: &Arc<CudaContext>) -> Result<Self> {
         static PTX: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -55,7 +71,7 @@ impl CudaSemanticSampler {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn enqueue(
+    pub(crate) fn enqueue_dual_column(
         &self,
         stream: &Arc<CudaStream>,
         logits: &CudaBuffer,
@@ -65,9 +81,16 @@ impl CudaSemanticSampler {
         seed: u64,
         semantic_step: u64,
         eos_id: u32,
-        result: &CudaBuffer,
+        output: DualSemanticColumn<'_>,
     ) -> Result<()> {
-        self.enqueue_with_column(
+        if output.acoustic_count == 0
+            || output.column.bytes() / 4 != output.acoustic_count + 2
+            || output.first_acoustic.bytes() != 4
+        {
+            return Err(FishError::InvalidShape("CUDA DualAR column size mismatch"));
+        }
+        let column = output.column.address(stream);
+        self.enqueue_into(
             stream,
             logits,
             history_mask,
@@ -76,8 +99,15 @@ impl CudaSemanticSampler {
             seed,
             semantic_step,
             eos_id,
-            result,
-            None,
+            SemanticOutput {
+                result: column + (output.acoustic_count * 4) as u64,
+                column,
+                first_acoustic: output.first_acoustic.address(stream),
+                semantic_begin: i32::try_from(output.semantic_begin)
+                    .map_err(|_| FishError::InvalidShape("CUDA semantic base exceeds I32"))?,
+                codebook_size: i32::try_from(output.codebook_size)
+                    .map_err(|_| FishError::InvalidShape("CUDA acoustic vocabulary exceeds I32"))?,
+            },
         )
     }
 
@@ -95,17 +125,48 @@ impl CudaSemanticSampler {
         result: &CudaBuffer,
         output_column: Option<&CudaBuffer>,
     ) -> Result<()> {
-        params.validate()?;
-        validate_vocabulary(vocabulary)?;
-        if output_column.is_some_and(|buffer| buffer.bytes() < 4) {
+        if result.bytes() != 8 || output_column.is_some_and(|buffer| buffer.bytes() < 4) {
             return Err(FishError::InvalidShape(
                 "CUDA semantic output column too short",
             ));
         }
+        self.enqueue_into(
+            stream,
+            logits,
+            history_mask,
+            vocabulary,
+            params,
+            seed,
+            semantic_step,
+            eos_id,
+            SemanticOutput {
+                result: result.address(stream),
+                column: output_column.map_or(0, |buffer| buffer.address(stream)),
+                first_acoustic: 0,
+                semantic_begin: 0,
+                codebook_size: 0,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_into(
+        &self,
+        stream: &Arc<CudaStream>,
+        logits: &CudaBuffer,
+        history_mask: &CudaBuffer,
+        vocabulary: usize,
+        params: SamplingParams,
+        seed: u64,
+        semantic_step: u64,
+        eos_id: u32,
+        output: SemanticOutput,
+    ) -> Result<()> {
+        params.validate()?;
+        validate_vocabulary(vocabulary)?;
         let packed_history = i32::from(history_mask.bytes() != vocabulary * 4);
         if logits.bytes() != vocabulary * 4
             || (packed_history != 0 && history_mask.bytes() != vocabulary.div_ceil(32) * 4)
-            || result.bytes() != 8
         {
             return Err(FishError::InvalidShape(
                 "CUDA semantic sampling buffer size mismatch",
@@ -117,9 +178,6 @@ impl CudaSemanticSampler {
             .map_err(|_| FishError::InvalidShape("CUDA semantic vocabulary exceeds i32"))?;
         let logits_ptr = logits.address(stream);
         let history_ptr = history_mask.address(stream);
-        let result_ptr = result.address(stream);
-        let column_ptr = output_column.unwrap_or(result).address(stream);
-        let write_column = i32::from(output_column.is_some());
         let groups = (vocab as u32).div_ceil(THREADS);
         let mut summaries = stream
             .alloc_zeros::<f64>(2 * groups as usize)
@@ -152,9 +210,11 @@ impl CudaSemanticSampler {
             .arg(&seed)
             .arg(&semantic_step)
             .arg(&eos_id)
-            .arg(&result_ptr)
-            .arg(&column_ptr)
-            .arg(&write_column)
+            .arg(&output.result)
+            .arg(&output.column)
+            .arg(&output.first_acoustic)
+            .arg(&output.semantic_begin)
+            .arg(&output.codebook_size)
             .arg(&summaries);
         unsafe {
             launch.launch(LaunchConfig {

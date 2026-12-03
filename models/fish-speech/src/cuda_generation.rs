@@ -2,7 +2,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use cudarc::driver::CudaStream;
 use fish_speech_core::{
-    ar_generation::{DualArBackend, DualArTrace, SlowArForward, SlowArLogits, generate_dual_ar},
+    ar_generation::{
+        DualArBackend, DualArStep, DualArTrace, SlowArForward, SlowArLogits, generate_dual_ar,
+    },
+    ar_stream_executor::ArStreamDevice,
     ar_stream_plan::{ArStreamPhase, ArStreamPlan},
     config::{FishModelConfig, ModelKind},
     conversation::EncodedConversation,
@@ -10,18 +13,16 @@ use fish_speech_core::{
     graph::Stage,
     graph_ir::{Graph, ScalarType, TensorType},
     sampling::{SamplingParams, SessionRng, logits_to_probs},
+    session::initial_acoustic_code,
     shape_profiles::ArProfileGroup,
     transformer_ir::TransformerIrFactory,
     trtx_blueprint::{Binding, TrtBlueprint},
 };
 
 use crate::{
-    cuda_fast_sampling::{
-        CudaFastSampler, allocate_token, parse_column, upload_column, upload_history_mask,
-    },
+    cuda_fast_sampling::{CudaFastSampler, allocate_token, parse_column, upload_history_masks},
     cuda_semantic_sampling::{
-        CudaSemanticSampler, allocate_semantic_result, parse_semantic_result,
-        upload_semantic_bitset,
+        CudaSemanticSampler, DualSemanticColumn, parse_semantic_result, upload_semantic_bitset,
     },
     cuda_stream::{CudaBuffer, CudaScratchPool},
     cuda_trtx::{
@@ -142,7 +143,14 @@ impl PreparedDualArPlans {
             }
         }
         let fast_decode = (0..config.num_codebooks)
-            .map(|step| PreparedArGraph::from_graph(factory.fast_decode(step)?))
+            .map(|step| {
+                let mut graph = PreparedArGraph::from_graph(factory.fast_decode(step)?)?;
+                if step == 0 {
+                    graph.plan = graph.plan.into_kv_prime()?;
+                    graph.outputs.clear();
+                }
+                Ok(graph)
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             config: config.clone(),
@@ -412,45 +420,6 @@ where
         )
     }
 
-    fn sample_semantic(
-        &mut self,
-        logits: &SlowArLogits,
-        history: &[usize],
-        params: SamplingParams,
-        eos_id: u32,
-        _host_sample: &mut dyn FnMut(&[f32], &[usize], SamplingParams) -> Result<u32>,
-    ) -> Result<(u32, bool)> {
-        if !matches!(logits, SlowArLogits::DevicePending) {
-            return Err(FishError::InvalidTransition(
-                "CUDA semantic logits were not device resident",
-            ));
-        }
-        let tensor = self.slow_logits.take().ok_or(FishError::InvalidTransition(
-            "CUDA semantic logits were not produced",
-        ))?;
-        let vocabulary = self.plans.config.vocab_size;
-        let history_mask = upload_semantic_bitset(self.session, vocabulary, history)?;
-        let result = allocate_semantic_result(self.session)?;
-        self.session.retain_cuda_buffer(tensor.clone());
-        self.session.retain_cuda_buffer(history_mask.clone());
-        self.session.retain_cuda_buffer(result.clone());
-        let stream = self.session.device_mut().stream().clone();
-        self.semantic_sampler.enqueue(
-            &stream,
-            &tensor,
-            &history_mask,
-            vocabulary,
-            params,
-            self.seed,
-            self.semantic_steps,
-            eos_id,
-            &result,
-        )?;
-        self.semantic_steps = self.semantic_steps.wrapping_add(1);
-        let bytes = self.session.read_output_bytes(&result)?;
-        parse_semantic_result(&bytes, vocabulary, eos_id)
-    }
-
     fn reset_fast(&mut self) -> Result<()> {
         self.session.reset_fast_prefix()
     }
@@ -482,52 +451,82 @@ where
         self.read_logits(plan, &outputs, "fast_logits")
     }
 
-    fn sample_fast_codes(
+    fn sample_column(
         &mut self,
-        initial: u32,
-        codebook_size: usize,
-        histories: &[Vec<usize>],
-        params: SamplingParams,
+        step: DualArStep<'_, CudaBuffer>,
         _host_sample: &mut dyn FnMut(&[f32], &[usize], SamplingParams) -> Result<u32>,
         on_codebook: &mut dyn FnMut(usize) -> Result<()>,
         is_cancelled: &mut dyn FnMut() -> bool,
-    ) -> Result<Vec<u32>> {
-        let count = histories.len() + 1;
+    ) -> Result<(u32, Vec<u32>)> {
+        let count = step.acoustic_histories.len() + 1;
         if count != self.plans.config.num_codebooks {
             return Err(FishError::InvalidShape("CUDA Fast codebook count mismatch"));
         }
         let vocab = self.plans.config.codebook_size;
-        if codebook_size != vocab {
+        if step.codebook_size != vocab {
             return Err(FishError::InvalidShape(
                 "CUDA Fast codebook vocabulary mismatch",
             ));
         }
-        let column = upload_column(self.session, initial, count)?;
-        self.session.retain_cuda_buffer(column.clone());
-        let initial_plan = self.plans.fast_decode.get(1);
-        let mut previous = if let Some(plan) = initial_plan {
-            self.tokens(&plan.plan, "previous_acoustic_code", &[initial])?
-        } else {
-            self.session.upload_runtime_input(
-                &TensorType::new(
-                    vec![1],
-                    ScalarType::I32,
-                    fish_speech_core::graph_ir::Layout::Plain,
-                ),
-                &i32::try_from(initial)
-                    .map_err(|_| FishError::InvalidShape("CUDA acoustic code exceeds i32"))?
-                    .to_le_bytes(),
-            )?
-        };
-        self.session.retain_cuda_buffer(previous.clone());
+        if !matches!(step.slow.logits, SlowArLogits::DevicePending) {
+            return Err(FishError::InvalidTransition(
+                "CUDA semantic logits were not device resident",
+            ));
+        }
+        let tensor = self.slow_logits.take().ok_or(FishError::InvalidTransition(
+            "CUDA semantic logits were not produced",
+        ))?;
+        let vocabulary = self.plans.config.vocab_size;
+        let semantic_history =
+            upload_semantic_bitset(self.session, vocabulary, step.semantic_history)?;
+        let column = self.session.device_mut().allocate_tensor(&TensorType::new(
+            vec![count + 2],
+            ScalarType::I32,
+            fish_speech_core::graph_ir::Layout::Plain,
+        ))?;
+        let token = allocate_token(self.session)?;
+        for buffer in [&tensor, &semantic_history, &column, &token] {
+            self.session.retain_cuda_buffer(buffer.clone());
+        }
         let stream = self.session.device_mut().stream().clone();
+        self.semantic_sampler.enqueue_dual_column(
+            &stream,
+            &tensor,
+            &semantic_history,
+            vocabulary,
+            step.params,
+            self.seed,
+            self.semantic_steps,
+            step.eos_id,
+            DualSemanticColumn {
+                column: &column,
+                first_acoustic: &token,
+                acoustic_count: count,
+                semantic_begin: step.semantic_begin_id,
+                codebook_size: vocab,
+            },
+        )?;
+        self.semantic_steps = self.semantic_steps.wrapping_add(1);
+        self.reset_fast()?;
+        self.prime_fast(step.slow.fast_context)?;
+        on_codebook(0)?;
         let seed = self.seed ^ self.fast_columns.wrapping_mul(0xd1b54a32d192ed03);
         self.fast_columns = self.fast_columns.wrapping_add(1);
-        for (offset, history) in histories.iter().enumerate() {
+        let history_masks = if step.acoustic_histories.is_empty() {
+            None
+        } else {
+            let masks = upload_history_masks(
+                self.session,
+                vocab,
+                step.acoustic_histories.iter().map(Vec::as_slice),
+            )?;
+            self.session.retain_cuda_buffer(masks.clone());
+            Some(masks)
+        };
+        for index in 1..count {
             if is_cancelled() {
                 return Err(FishError::InvalidTransition("synthesis cancelled"));
             }
-            let index = offset + 1;
             let plan = self
                 .plans
                 .fast_decode
@@ -536,7 +535,7 @@ where
                     "CUDA Fast plan missing for acoustic codebook",
                 ))?;
             let mut inputs = BTreeMap::new();
-            inputs.insert("previous_acoustic_code".to_owned(), previous);
+            inputs.insert("previous_acoustic_code".to_owned(), token.clone());
             let outputs =
                 self.session
                     .enqueue_with_contract(&plan.plan, plan.input_contract()?, &inputs)?;
@@ -545,27 +544,31 @@ where
             if ty.dtype != ScalarType::F32 || ty.shape != [1, 1, vocab] {
                 return Err(FishError::InvalidShape("CUDA Fast logits shape mismatch"));
             }
-            let history_mask = upload_history_mask(self.session, vocab, history)?;
-            let sampled = allocate_token(self.session)?;
             self.session.retain_cuda_buffer(logits.clone());
-            self.session.retain_cuda_buffer(history_mask.clone());
-            self.session.retain_cuda_buffer(sampled.clone());
-            self.fast_sampler.enqueue(
+            self.fast_sampler.enqueue_with_histories(
                 &stream,
                 &logits,
-                &history_mask,
+                history_masks.as_ref().expect("nonempty Fast history"),
                 vocab,
-                params,
+                step.params,
                 seed,
                 index,
-                &sampled,
+                &token,
                 &column,
             )?;
-            previous = sampled;
             on_codebook(index)?;
         }
-        let result = parse_column(&self.session.read_output_bytes(&column)?, count, vocab)?;
-        Ok(result)
+        let bytes = self.session.read_output_bytes(&column)?;
+        let (codes, semantic) = bytes.split_at(count * 4);
+        let (semantic, _) = parse_semantic_result(semantic, vocabulary, step.eos_id)?;
+        let initial = initial_acoustic_code(semantic, step.semantic_begin_id, vocab)?;
+        let acoustics = parse_column(codes, count, vocab)?;
+        if acoustics[0] != initial {
+            return Err(FishError::InvalidSampling(
+                "CUDA initial acoustic code mismatch",
+            ));
+        }
+        Ok((semantic, acoustics))
     }
 }
 
