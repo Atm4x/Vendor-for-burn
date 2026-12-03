@@ -589,16 +589,24 @@ impl CubeClPreparedFireflyEncoder {
     pub fn prepared_weight_count(&self) -> usize { self.device_weights.len() }
 
     pub fn encode_mono_pcm(&self, pcm: &[f32]) -> Result<Vec<i32>> {
-        let pre_fsq = self.graph.nodes[self.graph.output].inputs[0];
-        let expected_frames = self.graph.nodes.iter().find(|n| n.operation == FireflyOp::LogMel)
+        self.encode_mono_pcm_for_graph(pcm, &self.graph)
+    }
+
+    pub(super) fn encode_mono_pcm_for_graph(
+        &self,
+        pcm: &[f32],
+        graph: &FireflyGraph,
+    ) -> Result<Vec<i32>> {
+        let pre_fsq = graph.nodes[graph.output].inputs[0];
+        let expected_frames = graph.nodes.iter().find(|n| n.operation == FireflyOp::LogMel)
             .ok_or(FishError::InvalidShape("missing prepared LogMel boundary"))?.output.frames;
         if pcm.len() / fish_speech_core::audio::HOP_LENGTH != expected_frames {
             return Err(FishError::InvalidShape("PCM length mismatches prepared Firefly graph"));
         }
         let mel = self.frontend.transform_device(pcm)?;
         let device = self.executor.reference_device_from_handle(
-            &self.graph, &self.checkpoint, 1, fish_speech_core::audio::N_MELS,
-            mel.frames, mel.handle, mel.retained, &self.graph.nodes[pre_fsq].name,
+            graph, &self.checkpoint, 1, fish_speech_core::audio::N_MELS,
+            mel.frames, mel.handle, mel.retained, &graph.nodes[pre_fsq].name,
             Some(&self.device_weights),
         )?;
         let _keep_alive = &device.retained;

@@ -327,6 +327,16 @@ impl EngineRegistry {
             .resident_bytes)
     }
 
+    pub(crate) fn load_runtime_cache(&self, key: &str) -> Option<Vec<u8>> {
+        let path = self.directory.join(format!("{key}.rtxjit"));
+        read_verified(&path, key, self.max_engine_bytes).ok().flatten()
+    }
+
+    pub(crate) fn save_runtime_cache(&self, key: &str, kernels: &[u8]) -> Result<(), EngineError> {
+        let path = self.directory.join(format!("{key}.rtxjit"));
+        persist_engine(&path, key, kernels, MAX_DISK_CACHE_BYTES)
+    }
+
     pub fn resident_engines(&self) -> Result<usize, EngineError> {
         Ok(self
             .loaded
@@ -405,7 +415,7 @@ fn persist_engine(path: &Path, key: &str, engine: &[u8], limit: u64) -> Result<(
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let existing = entry.path();
-            if existing == path || existing.extension().and_then(|ext| ext.to_str()) != Some("rtxplan")
+            if existing == path || !matches!(existing.extension().and_then(|ext| ext.to_str()), Some("rtxplan" | "rtxjit"))
                 || !existing.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| hex_sha256(stem).is_some())
                 || !entry.file_type()?.is_file()
             {

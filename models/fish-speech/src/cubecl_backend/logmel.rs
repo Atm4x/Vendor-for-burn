@@ -20,7 +20,7 @@ fn reflect_hann_kernel(
     bit_reverse: &[i32],
     hann: &[f32],
     output: &mut [f32],
-    #[comptime] samples: usize,
+    samples: usize,
  ) {
     if ABSOLUTE_POS < output.len() / 2 {
         let frame = ABSOLUTE_POS / N_FFT;
@@ -85,7 +85,7 @@ fn mel_projection_kernel(
     magnitudes: &[f32],
     filters: &[f32],
     output: &mut [f32],
-    #[comptime] frames: usize,
+    frames: usize,
 ) {
     if ABSOLUTE_POS < output.len() {
         let mel = ABSOLUTE_POS / frames;

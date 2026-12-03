@@ -62,7 +62,8 @@ impl KvWrite2d {
             || self.row_bytes % 2 != 0
             || self.rows == 0
             || self.frames == 0
-            || self.row_bytes != self.source_pitch_bytes
+            || self.row_bytes == 0
+            || self.row_bytes > self.source_pitch_bytes
             || self
                 .destination_offset_bytes
                 .checked_add(self.row_bytes)
@@ -74,11 +75,12 @@ impl KvWrite2d {
         }
         let dst_pitch = self.destination_pitch_bytes / 2;
         let src_pitch = self.source_pitch_bytes / 2;
+        let count = self.row_bytes / 2;
         let offset = self.destination_offset_bytes / 2;
         for row in 0..self.rows {
             let dst = row * dst_pitch + offset;
             let src = row * src_pitch;
-            cache[dst..dst + src_pitch].copy_from_slice(&new_values[src..src + src_pitch]);
+            cache[dst..dst + count].copy_from_slice(&new_values[src..src + count]);
         }
         Ok(())
     }
@@ -114,6 +116,24 @@ mod tests {
                 .iter()
                 .all(|v| *v == 0x7FC1));
         }
+    }
+
+    #[test]
+    fn padded_source_rows_append_only_the_valid_frames() {
+        let layout = Bf16KvLayout {
+            batch: 1,
+            kv_heads: 2,
+            capacity: 8,
+            head_dim: 2,
+        };
+        let mut write = layout.write_plan(3, 4).unwrap();
+        write.frames = 2;
+        write.row_bytes = 8;
+        let values = (1..=16).collect::<Vec<u16>>();
+        let mut dst = vec![0u16; 32];
+        write.apply_bf16_reference(&mut dst, &values).unwrap();
+        assert_eq!(&dst[6..12], &[1, 2, 3, 4, 0, 0]);
+        assert_eq!(&dst[22..28], &[9, 10, 11, 12, 0, 0]);
     }
 
     #[test]

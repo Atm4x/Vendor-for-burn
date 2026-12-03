@@ -217,6 +217,10 @@ impl<'a> TransformerIrFactory<'a> {
         self.slow(Stage::SlowPrefill, prompt_len, prompt_len)
     }
 
+    pub fn slow_prefill_tile(&self, capacity: usize, tile_len: usize) -> Result<Graph> {
+        self.slow(Stage::SlowPrefill, capacity, tile_len)
+    }
+
     pub fn slow_decode(&self, active_len: usize) -> Result<Graph> {
         self.slow(Stage::SlowDecode, active_len, 1)
     }

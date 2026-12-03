@@ -30,6 +30,7 @@ pub enum TrtPrimitive {
         epsilon_bits: u32,
     },
     SliceLastSequenceToken,
+    GatherSequenceToken,
     EmbeddingGather,
     FishEmbedding {
         num_codebooks: usize,
@@ -51,6 +52,8 @@ pub enum TrtPrimitive {
         q_heads: usize,
         kv_heads: usize,
     },
+    GqaAttentionPrefix,
+    PackedDecodeAttentionPrefix,
     KvActivePrefix {
         active_len: usize,
     },

@@ -271,6 +271,16 @@ pub fn lower_blueprint(
             TrtPrimitive::RotaryCoefficients => {
                 crate::trtx_ar_ops::lower_rotary_coefficients(network, args[0], args[1], args[2])?
             }
+            TrtPrimitive::GqaAttentionPrefix | TrtPrimitive::PackedDecodeAttentionPrefix => {
+                crate::trtx_ar_ops::lower_gqa_attention_prefix(
+                    network,
+                    args[0],
+                    args[1],
+                    args[2],
+                    args[3],
+                    step.primitive == TrtPrimitive::PackedDecodeAttentionPrefix,
+                )?
+            }
             TrtPrimitive::GqaAttentionMasked { q_heads, kv_heads } => {
                 crate::trtx_ar_ops::lower_gqa_attention_masked(
                     network, args[0], args[1], args[2], args[3], q_heads, kv_heads,
@@ -296,6 +306,13 @@ pub fn lower_blueprint(
                         &[dims[0], dims[1], active_len as i64, dims[3]],
                         &[1, 1, 1, 1],
                     )
+                    .map_err(trt)?
+                    .output(network, 0)
+                    .map_err(trt)?
+            }
+            TrtPrimitive::GatherSequenceToken => {
+                network
+                    .add_gather(args[0], args[1], 1)
                     .map_err(trt)?
                     .output(network, 0)
                     .map_err(trt)?
