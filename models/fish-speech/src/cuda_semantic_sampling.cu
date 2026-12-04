@@ -69,7 +69,9 @@ extern "C" __global__ void fish_semantic_sample(
     int eos_id,
     int* result,
     int* output_column,
-    int write_column,
+    int* first_acoustic,
+    int semantic_begin,
+    int codebook_size,
     const double* tiles
 ) {
     __shared__ double sums[256];
@@ -96,7 +98,11 @@ extern "C" __global__ void fish_semantic_sample(
         __syncthreads();
     }
     if (invalid || vocabulary <= 0 || !isfinite(maxima[0])) {
-        if (tid == 0) { result[0] = -1; result[1] = -1; }
+        if (tid == 0) {
+            result[0] = -1;
+            result[1] = -1;
+            if (first_acoustic) { *first_acoustic = 0; output_column[0] = 0; }
+        }
         return;
     }
     float maximum = maxima[0];
@@ -139,7 +145,11 @@ extern "C" __global__ void fish_semantic_sample(
     }
     __syncthreads();
     if (!(total_mass > 0.0) || !isfinite(total_mass)) {
-        if (tid == 0) { result[0] = -1; result[1] = -1; }
+        if (tid == 0) {
+            result[0] = -1;
+            result[1] = -1;
+            if (first_acoustic) { *first_acoustic = 0; output_column[0] = 0; }
+        }
         return;
     }
 
@@ -277,6 +287,13 @@ extern "C" __global__ void fish_semantic_sample(
     if (tid == 0) {
         result[0] = counts[0];
         result[1] = (counts[0] >= 0 && counts[0] == eos_id) ? 1 : 0;
-        if (write_column) output_column[0] = counts[0];
+        if (first_acoustic) {
+            int initial = counts[0] > semantic_begin ? counts[0] - semantic_begin : 0;
+            if (initial >= codebook_size) initial = 0;
+            *first_acoustic = initial;
+            output_column[0] = initial;
+        } else if (output_column) {
+            output_column[0] = counts[0];
+        }
     }
 }

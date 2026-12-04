@@ -16,7 +16,7 @@ __device__ __forceinline__ uint64_t fish_mix64(uint64_t x) {
 
 extern "C" __global__ void fish_fast_sample(
     const float* logits,
-    const int* history_mask,
+    const uint32_t* history_mask,
     int vocabulary,
     int logits_offset,
     int padded,
@@ -41,7 +41,7 @@ extern "C" __global__ void fish_fast_sample(
             value = logits[logits_offset + i];
             if (!isfinite(value)) {
                 atomicExch(&invalid, 1);
-            } else if (history_mask[i]) {
+            } else if ((history_mask[i >> 5] >> (i & 31)) & 1u) {
                 value = value < 0.0f ? value * repetition_penalty : value / repetition_penalty;
             }
         }
@@ -57,8 +57,10 @@ extern "C" __global__ void fish_fast_sample(
         return;
     }
 
+    const unsigned sort_lanes = __ballot_sync(0xffffffff, tid < padded);
     for (int length = 2; length <= padded; length <<= 1) {
-        for (int stride = length >> 1; stride > 0; stride >>= 1) {
+        int stride = length >> 1;
+        for (; stride >= 32; stride >>= 1) {
             for (int i = tid; i < padded; i += static_cast<int>(blockDim.x)) {
                 int peer = i ^ stride;
                 if (peer > i) {
@@ -78,6 +80,24 @@ extern "C" __global__ void fish_fast_sample(
             }
             __syncthreads();
         }
+        for (int i = tid; i < padded; i += static_cast<int>(blockDim.x)) {
+            float value = score[i];
+            int id = token_id[i];
+            const bool descending = (i & length) == 0;
+            for (int lane_stride = stride; lane_stride > 0; lane_stride >>= 1) {
+                const float peer_value = __shfl_xor_sync(sort_lanes, value, lane_stride);
+                const int peer_id = __shfl_xor_sync(sort_lanes, id, lane_stride);
+                const bool before = value > peer_value || (value == peer_value && id < peer_id);
+                const bool take_before = ((i & lane_stride) == 0) == descending;
+                if (take_before != before) {
+                    value = peer_value;
+                    id = peer_id;
+                }
+            }
+            score[i] = value;
+            token_id[i] = id;
+        }
+        __syncthreads();
     }
 
     __shared__ double warp_sums[32];

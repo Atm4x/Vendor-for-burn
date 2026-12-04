@@ -279,8 +279,24 @@ impl ArStreamPlan<Arc<TrtBlueprint>> {
 }
 
 impl<N: ArNetworkSegment> ArStreamPlan<N> {
+    /// Fast AR priming consumes only the cache writes. The final network would
+    /// compute logits for a codebook whose first token comes from Slow AR.
+    pub fn into_kv_prime(mut self) -> Result<Self> {
+        self.validate()?;
+        if !matches!(self.phases.last(), Some(ArStreamPhase::Network(_))) {
+            return Err(FishError::InvalidShape(
+                "AR prime requires a terminal network to discard",
+            ));
+        }
+        self.phases.pop();
+        self.final_outputs.clear();
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if self.phases.len() < 3 || self.phases.len() % 2 == 0 {
+        let terminal_writes = self.phases.len().is_multiple_of(2);
+        if self.phases.len() < 2 || terminal_writes != self.final_outputs.is_empty() {
             return Err(FishError::InvalidShape("AR stream phase order invalid"));
         }
         let mut physical_writes = BTreeSet::<Binding>::new();
@@ -320,9 +336,6 @@ impl<N: ArNetworkSegment> ArStreamPlan<N> {
                 }
                 _ => return Err(FishError::InvalidShape("AR stream phase kind mismatch")),
             }
-        }
-        if self.final_outputs.is_empty() {
-            return Err(FishError::InvalidShape("AR stream has no final outputs"));
         }
         Ok(())
     }
@@ -436,6 +449,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fast_prime_stops_after_the_last_cache_write() {
+        let config = FishModelConfig::synthetic_dual_ar_fixture();
+        let graph = TransformerIrFactory::new(&config)
+            .unwrap()
+            .fast_decode(0)
+            .unwrap();
+        let full = ArStreamPlan::from_graph(&graph).unwrap();
+        let prime = full.clone().into_kv_prime().unwrap();
+        assert_eq!(prime.network_count() + 1, full.network_count());
+        assert_eq!(prime.external_copy_count(), full.external_copy_count());
+        assert_eq!(prime.cache_aliases, full.cache_aliases);
+        assert!(prime.final_outputs.is_empty());
+        assert!(matches!(
+            prime.phases.last(),
+            Some(ArStreamPhase::KvWrites(_))
+        ));
     }
 
     #[test]
