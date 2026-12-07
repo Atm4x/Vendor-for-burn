@@ -3,6 +3,7 @@ use crate::{audio::{SAMPLE_RATE, StreamingMel}, decode::{Word, ctc_argmax, words
 use anyhow::{Context, Result, bail, ensure};
 use burn::tensor::{Device, Tensor, TensorData};
 use std::sync::Arc;
+use crate::worker_trace as trace;
 
 /// Text and words are publication deltas; token IDs and frames are newly decoded tokens.
 /// Frame and word coordinates are relative to the start of this utterance.
@@ -48,7 +49,13 @@ impl HeadState {
         match (&self.head.decoder, &mut self.state) {
             (Decoder::Ctc(head), DecodeState::Ctc { previous, offset }) => {
                 let classes = head.num_classes();
-                let labels = ctc_argmax(&head.logits(encoded)?.into_data().try_to_vec::<f32>()?, count, classes)?;
+                trace::stage("ctc.logits.begin");
+                let logits = head.logits(encoded)?;
+                trace::stage("ctc.logits.end");
+                trace::stage("ctc.readback.begin");
+                let data = logits.into_data().try_to_vec::<f32>()?;
+                trace::stage("ctc.readback.end");
+                let labels = ctc_argmax(&data, count, classes)?;
                 let end = offset.checked_add(count).context("CTC frame offset overflow")?;
                 for (frame, id) in labels.into_iter().enumerate() {
                     if id != classes - 1 && Some(id) != *previous {
@@ -84,6 +91,7 @@ impl HeadState {
                 }
             }
         }
+        trace::stage("head.tokenize.begin");
         let mut text = self.head.tokenizer.decode(&self.ids[..count])?;
         let words = if timestamps {
             let all = words_at_frame_shift(&self.head.tokenizer, &self.ids[..count], &self.frames[..count], shift, total_frames)?;
@@ -98,6 +106,7 @@ impl HeadState {
             if !final_packet { text.truncate(text.trim_end_matches('\u{fffd}').len()); }
             None
         };
+        trace::stage("head.tokenize.end");
         let delta = text.chars().skip(self.published.chars().count()).collect();
         self.published = text;
         Ok(StreamTranscription { text: delta, words, token_ids: self.ids[start..].to_vec(), frames: self.frames[start..].to_vec() })
@@ -166,15 +175,37 @@ impl ZapformerStream {
     }
 
     fn push_inner(&mut self, pcm: &[f32], final_packet: bool) -> Result<StreamPacket> {
-        let features = self.mel.push(pcm)?.map(|f| Tensor::<3>::from_data(TensorData::new(f.values,[1,f.n_mels,f.frames]),&self.device).swap_dims(1,2));
-        let encoded = self.encoder.push_conditioned(features, final_packet, self.language.as_ref())?.map(|x|match &self.language { Some(l) => l.fuse(x), None => x });
+        trace::stage("model.mel.begin");
+        let mel = self.mel.push(pcm)?;
+        trace::stage("model.mel.end");
+        let features = mel.map(|f| {
+            trace::stage("model.feature_upload.begin");
+            let features = Tensor::<3>::from_data(TensorData::new(f.values,[1,f.n_mels,f.frames]),&self.device).swap_dims(1,2);
+            trace::stage("model.feature_upload.end");
+            features
+        });
+        trace::stage("model.encoder.begin");
+        let encoded = self.encoder.push_conditioned(features, final_packet, self.language.as_ref())?;
+        trace::stage("model.encoder.end");
+        let encoded = encoded.map(|x|match &self.language { Some(l) => l.fuse(x), None => x });
+        trace::stage("model.fuse.end");
         let frames = self.encoder.position();
         let result = match &mut self.heads {
-            HeadStates::Single(head) => StreamPacket::Single(head.packet(encoded,final_packet,self.timestamps,self.shift,frames,self.mel.samples())?),
-            HeadStates::Dual { raw,e2e } => StreamPacket::Dual {
-                raw: raw.packet(encoded.clone(),final_packet,self.timestamps,self.shift,frames,self.mel.samples())?,
-                e2e: e2e.packet(encoded,final_packet,self.timestamps,self.shift,frames,self.mel.samples())?,
-            },
+            HeadStates::Single(head) => {
+                trace::stage("model.head.single.begin");
+                let packet = head.packet(encoded,final_packet,self.timestamps,self.shift,frames,self.mel.samples())?;
+                trace::stage("model.head.single.end");
+                StreamPacket::Single(packet)
+            }
+            HeadStates::Dual { raw,e2e } => {
+                trace::stage("model.head.raw.begin");
+                let raw = raw.packet(encoded.clone(),final_packet,self.timestamps,self.shift,frames,self.mel.samples())?;
+                trace::stage("model.head.raw.end");
+                trace::stage("model.head.e2e.begin");
+                let e2e = e2e.packet(encoded,final_packet,self.timestamps,self.shift,frames,self.mel.samples())?;
+                trace::stage("model.head.e2e.end");
+                StreamPacket::Dual { raw, e2e }
+            }
         };
         self.finished = final_packet;
         Ok(result)

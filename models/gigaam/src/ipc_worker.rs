@@ -1,7 +1,8 @@
 use native_worker_ipc::runtime::RuntimeOptions;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use burn::tensor::Device;
 use gigaam_rs::{
-    AsrOptions, ModelKind,
+    AsrOptions, ModelKind, worker_trace as trace,
     zapformer::{HeadSelection, StreamPacket, StreamTranscription, ZapformerStream, language::LanguageTag},
     audio::{self, SpeechRegionSeconds},
     model_registry::{known_models, is_zapformer_model},
@@ -17,10 +18,47 @@ use std::{
 };
 use uuid::Uuid;
 
+struct TracedReplyWriter<'a, W> {
+    inner: &'a mut W,
+    writes: usize,
+}
+
+impl<W: Write> TracedReplyWriter<'_, W> {
+    fn before(&self) {
+        if self.writes == 0 { trace::stage("ipc.first_sink_write.begin"); }
+        trace::output_index("ipc.sink_write.begin", self.writes);
+    }
+
+    fn after(&mut self, success: bool) {
+        if self.writes == 0 && success { trace::stage("ipc.first_sink_write.end"); }
+        if success { trace::output_index("ipc.sink_write.end", self.writes); }
+        self.writes += 1;
+    }
+}
+
+impl<W: Write> Write for TracedReplyWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.before();
+        let result = self.inner.write(bytes);
+        self.after(result.is_ok());
+        result
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.before();
+        let result = self.inner.write_all(bytes);
+        self.after(result.is_ok());
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
+}
+
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_SOURCE: u64 = 64 * 1024 * 1024;
 const MAX_STREAM_PACKET: u64 = 4 * 16000 * 10;
+const INLINE_PCM_TRANSPORT: &str = "pcm_i16le_base64_v1";
 const MAX_STREAM_SAMPLES: usize = 16000 * 60 * 5;
 
 #[derive(Deserialize)]
@@ -84,7 +122,109 @@ struct StreamStart {
 struct StreamPush {
     stream_id: Uuid,
     packet_index: u64,
-    input: Snapshot,
+    input: StreamInput,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StreamInput {
+    Inline(InlinePcm),
+    Snapshot(Snapshot),
+}
+
+impl StreamInput {
+    fn resolve(self, read_snapshot: impl FnOnce(Snapshot) -> Result<Vec<f32>, String>) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Inline(input) => {
+                trace::stage("stream_push.inline_pcm.begin");
+                let pcm = input.decode()?;
+                trace::stage("stream_push.inline_pcm.end");
+                Ok(pcm)
+            }
+            Self::Snapshot(input) => read_snapshot(input),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InlinePcm {
+    sample_count: usize,
+    pcm_i16le_base64: String,
+}
+
+impl InlinePcm {
+    fn decode(self) -> Result<Vec<f32>, String> {
+        let expected = self.sample_count.checked_mul(2)
+            .filter(|&n| n >= 2 && n <= MAX_STREAM_PACKET as usize / 2)
+            .ok_or("invalid inline PCM sample count")?;
+        if self.pcm_i16le_base64.len() != expected.div_ceil(3) * 4 {
+            return Err("invalid inline PCM frame length".into());
+        }
+        let decoded = STANDARD.decode(self.pcm_i16le_base64)
+            .map_err(|_| "invalid inline PCM encoding")?;
+        if decoded.len() != expected {
+            return Err("inline PCM sample count does not match".into());
+        }
+        Ok(decoded.chunks_exact(2)
+            .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0)
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod inline_pcm_tests {
+    use super::*;
+
+    #[test]
+    fn inline_pcm_is_bit_exact_for_every_i16() {
+        let bytes: Vec<_> = (i16::MIN..=i16::MAX).flat_map(i16::to_le_bytes).collect();
+        let pcm = InlinePcm { sample_count: 65_536, pcm_i16le_base64: STANDARD.encode(bytes) }.decode().unwrap();
+        assert_eq!(pcm.len(), 65_536);
+        for (sample, expected) in pcm.into_iter().zip(i16::MIN..=i16::MAX) {
+            assert_eq!(sample.to_bits(), (f32::from(expected) / 32768.0).to_bits());
+        }
+    }
+
+    #[test]
+    fn blocked_snapshot_open_cannot_block_inline_pcm() {
+        use std::{sync::mpsc, time::Duration};
+
+        let expected = vec![-1.0, 0.0, f32::from(i16::MAX) / 32768.0];
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (open_tx, open_rx) = mpsc::sync_channel(0);
+        let (legacy_tx, legacy_rx) = mpsc::sync_channel(1);
+        let worker_expected = expected.clone();
+        let legacy = std::thread::spawn(move || {
+            let input = StreamInput::Snapshot(Snapshot { file_name: "test.f32".into(), size_bytes: 12, sha256: String::new() });
+            let result = input.resolve(|_| {
+                entered_tx.send(()).unwrap();
+                open_rx.recv().unwrap();
+                Ok(worker_expected)
+            });
+            legacy_tx.send(result).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let inline = StreamInput::Inline(InlinePcm {
+            sample_count: 3,
+            pcm_i16le_base64: STANDARD.encode([0, 128, 0, 0, 255, 127]),
+        }).resolve(|_| panic!("inline must not call the file adapter")).unwrap();
+        assert_eq!(inline, expected);
+        assert!(matches!(legacy_rx.recv_timeout(Duration::from_millis(30)), Err(mpsc::RecvTimeoutError::Timeout)));
+        open_tx.send(()).unwrap();
+        assert_eq!(legacy_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap(), expected);
+        legacy.join().unwrap();
+    }
+
+    #[test]
+    fn inline_pcm_rejects_bad_size_encoding_and_mixed_input() {
+        let frame = |sample_count, encoded: &str| InlinePcm { sample_count, pcm_i16le_base64: encoded.into() };
+        for bad in [frame(0, ""), frame(160_001, ""), frame(usize::MAX, ""), frame(1, "X"), frame(1, "!!!!!==="), frame(2, "AAA=")] {
+            assert!(bad.decode().is_err());
+        }
+        let mixed = json!({"sample_count":1,"pcm_i16le_base64":"AAA=","file_name":"ignored.f32","size_bytes":4,"sha256":"ignored"});
+        assert!(serde_json::from_value::<StreamInput>(mixed).is_err());
+    }
 }
 
 #[derive(Deserialize)]
@@ -163,7 +303,7 @@ impl Worker {
                     "max_source_bytes": MAX_SOURCE,
                     "kind": self.infer_kind(),
                     "external_vad": true,
-                    "streaming": if self.stream_supported() { json!({"pcm_format":"f32le", "sample_rate_hz":16000, "channels":1, "max_packet_bytes":MAX_STREAM_PACKET, "max_utterance_samples":MAX_STREAM_SAMPLES, "max_active_streams":1}) } else { Value::Null },
+                    "streaming": if self.stream_supported() { json!({"pcm_format":"f32le", "sample_rate_hz":16000, "channels":1, "max_packet_bytes":MAX_STREAM_PACKET, "max_utterance_samples":MAX_STREAM_SAMPLES, "max_active_streams":1, "packet_transport":INLINE_PCM_TRANSPORT}) } else { Value::Null },
                 },
             })),
             "load" => {
@@ -172,6 +312,7 @@ impl Worker {
                 if self.model.is_some() || load.model_id != self.model_id {
                     return Err("model does not match the package or is already loaded".into());
                 }
+                trace::stage("load.checkpoint.begin");
                 let service = match &self.weights {
                     WeightsSource::Directory(dir) => {
                         let file = self.checkpoint(dir)?;
@@ -191,6 +332,7 @@ impl Worker {
                             .map(GigaAmService::from_loaded)
                     }
                 }.map_err(|error| format!("{error:#}"))?;
+                trace::stage("load.checkpoint.end");
                 if service.status().model_kind != self.model_kind {
                     return Err("checkpoint model family differs from package model_id".into());
                 }
@@ -204,6 +346,7 @@ impl Worker {
             "warmup" => {
                 let service = self.model.as_ref().ok_or("model is not loaded")?;
                 let pcm = vec![0.0_f32; audio::SAMPLE_RATE as usize];
+                trace::stage("warmup.model.begin");
                 if self.model_kind.is_ctc() || self.model_kind.is_rnnt() {
                     service.transcribe_short_16k(&pcm, false)
                         .map_err(|error| format!("{error:#}"))?;
@@ -220,6 +363,7 @@ impl Worker {
                         return Err("model warmup produced invalid probabilities".into());
                     }
                 }
+                trace::stage("warmup.model.end");
                 self.warm = true;
                 Ok(json!({"warm": true}))
             }
@@ -262,7 +406,9 @@ impl Worker {
         }
         if self.stream.is_some() { return Err("an utterance stream is already active".into()); }
         let service = self.model.as_ref().filter(|_|self.warm).ok_or("model is not ready")?;
+        trace::stage("stream_start.state.begin");
         let state = service.start_stream(payload.future_context_ms,payload.language.as_ref(),payload.word_timestamps).map_err(|e|format!("{e:#}"))?;
+        trace::stage("stream_start.state.end");
         self.stream = Some(ActiveStream { id:request.id,next_packet:0,samples:0,state });
         Ok(json!({"stream_id":request.id,"next_packet_index":0}))
     }
@@ -275,21 +421,34 @@ impl Worker {
 
     fn stream_push(&mut self, request: &Request) -> Result<Value, String> {
         let payload: StreamPush = serde_json::from_value(request.payload.clone()).map_err(|e|e.to_string())?;
+        trace::stage("stream_push.state.validate.begin");
         let previous = self.require_stream(payload.stream_id,Some(payload.packet_index))?.samples;
-        let (bytes,_) = read_snapshot_format(&self.input_dir,&payload.input,&["f32"],MAX_STREAM_PACKET)?;
-        if bytes.len()%4 != 0 { return Err("PCM snapshot is not aligned to float32".into()); }
-        let pcm: Vec<f32> = bytes.chunks_exact(4).map(|b|f32::from_le_bytes(b.try_into().unwrap())).collect();
-        if pcm.iter().any(|v| !v.is_finite()) { return Err("PCM snapshot contains nonfinite samples".into()); }
+        trace::stage("stream_push.state.validate.end");
+        let pcm = payload.input.resolve(|input| {
+            let (bytes, _) = read_snapshot_format(&self.input_dir, &input, &["f32"], MAX_STREAM_PACKET)?;
+            if bytes.len() % 4 != 0 { return Err("PCM snapshot is not aligned to float32".into()); }
+            trace::stage("stream_push.pcm_decode.begin");
+            let pcm: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            if pcm.iter().any(|v| !v.is_finite()) { return Err("PCM snapshot contains nonfinite samples".into()); }
+            trace::stage("stream_push.pcm_decode.end");
+            Ok(pcm)
+        }).inspect_err(|_| worker_diagnostic("stream_input_failed"))?;
         let samples = previous.checked_add(pcm.len()).filter(|&n|n<=MAX_STREAM_SAMPLES).ok_or("utterance sample limit exceeded")?;
         let state = self.stream.as_mut().unwrap();
+        trace::stage("stream_push.model.begin");
+        worker_diagnostic("stream_decode_started");
         let result = state.state.push(&pcm,false);
+        trace::stage("stream_push.model.end");
         match result {
             Ok(packet) => {
                 state.samples=samples;
                 state.next_packet+=1;
-                Ok(stream_reply(state.id,payload.packet_index,samples,state.state.encoded_frames(),false,packet))
+                trace::stage("stream_push.reply_value.begin");
+                let value = stream_reply(state.id,payload.packet_index,samples,state.state.encoded_frames(),false,packet);
+                trace::stage("stream_push.reply_value.end");
+                Ok(value)
             }
-            Err(error) => { self.stream=None; Err(format!("stream discarded after inference error: {error:#}")) }
+            Err(error) => { worker_diagnostic("stream_decode_failed"); self.stream=None; Err(format!("stream discarded after inference error: {error:#}")) }
         }
     }
 
@@ -297,8 +456,16 @@ impl Worker {
         let payload: StreamFinish = serde_json::from_value(request.payload.clone()).map_err(|e|e.to_string())?;
         self.require_stream(payload.stream_id,Some(payload.packet_index))?;
         let mut state=self.stream.take().unwrap();
-        let packet=state.state.flush().map_err(|e|format!("stream discarded after finalization error: {e:#}"))?;
-        Ok(stream_reply(state.id,payload.packet_index,state.samples,state.state.encoded_frames(),true,packet))
+        worker_diagnostic("stream_decode_started");
+        trace::stage("stream_finish.model.begin");
+        let packet=state.state.flush()
+            .inspect_err(|_| worker_diagnostic("stream_decode_failed"))
+            .map_err(|e|format!("stream discarded after finalization error: {e:#}"))?;
+        trace::stage("stream_finish.model.end");
+        trace::stage("stream_finish.reply_value.begin");
+        let value = stream_reply(state.id,payload.packet_index,state.samples,state.state.encoded_frames(),true,packet);
+        trace::stage("stream_finish.reply_value.end");
+        Ok(value)
     }
 
     fn infer_kind(&self) -> &'static str {
@@ -444,18 +611,32 @@ fn read_snapshot_format<'a>(root: &Path, snapshot: &'a Snapshot, formats: &[&str
        snapshot.sha256.len() != 64 || !snapshot.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid audio snapshot".into());
     }
+    trace::stage("snapshot.path_check.begin");
     let path = root.join(name);
     require_regular_file(&path)?;
     if path.canonicalize().map_err(|e| e.to_string())?.parent() != Some(root) {
         return Err("audio snapshot must be inside the worker input directory".into());
     }
+    trace::stage("snapshot.path_check.end");
+    trace::stage("snapshot.read.begin");
+    trace::stage("snapshot.open.begin");
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    trace::stage("snapshot.open.end");
+    trace::stage("snapshot.read_bytes.begin");
     let mut bytes = Vec::new();
-    File::open(path).map_err(|e| e.to_string())?.take(snapshot.size_bytes + 1)
-        .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    let mut reader = file.take(snapshot.size_bytes + 1);
+    reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    trace::stage("snapshot.read_bytes.end");
+    trace::stage("snapshot.close.begin");
+    drop(reader);
+    trace::stage("snapshot.close.end");
+    trace::stage("snapshot.read.end");
+    trace::stage("snapshot.hash.begin");
     if bytes.len() as u64 != snapshot.size_bytes ||
        format!("{:x}", Sha256::digest(&bytes)) != snapshot.sha256 {
         return Err("audio snapshot size or digest does not match".into());
     }
+    trace::stage("snapshot.hash.end");
     Ok((bytes, ext))
 }
 
@@ -503,6 +684,8 @@ fn runtime_backend(backend: &str) -> Result<(Device, &'static str), String> {
 }
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    trace::init();
+    trace::stage("worker.args.begin");
     let mut model_id = None;
     let mut model_dir = None;
     let mut checkpoint = None;
@@ -544,7 +727,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let kind = ModelKind::from_model_name(&model_name).ok_or("unsupported GigaAM model kind")?;
     let backend = backend.ok_or("missing --backend")?;
+    trace::stage("worker.args.end");
+    trace::stage("worker.runtime.begin");
     runtime_options.configure(&backend)?;
+    trace::stage("worker.runtime.end");
+    trace::stage("worker.device.begin");
     let (mut device, variant) = runtime_backend(&backend)?;
     let gpu_id = if let Some(raw) = gpu_id {
         let id: gpu_device_resolver::GpuId = raw.parse().map_err(|e: gpu_device_resolver::ResolveError| e.to_string())?;
@@ -552,6 +739,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             .map_err(|e| e.to_string())?.device;
         Some(id.to_string())
     } else { None };
+    trace::stage("worker.device.end");
     let weights = match (checkpoint, model_dir) {
         (Some(checkpoint), None) => WeightsSource::Explicit { checkpoint, config, tokenizer, raw_tokenizer, e2e_tokenizer },
         (None, Some(dir)) if [config, tokenizer, raw_tokenizer, e2e_tokenizer].iter().all(Option::is_none) => WeightsSource::Directory(dir),
@@ -575,25 +763,89 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut frame = Vec::new();
+    trace::stage("worker.ready");
+    worker_diagnostic("ready");
     loop {
         frame.clear();
+        trace::stage("ipc.read.begin");
         let count = input.by_ref().take((MAX_FRAME + 1) as u64).read_until(b'\n', &mut frame)
-            .map_err(|e| e.to_string())?;
-        if count == 0 { return Ok(()); }
+            .map_err(|e| { worker_diagnostic("input_failed"); e.to_string() })?;
+        trace::stage("ipc.read.end");
+        if count == 0 { trace::finish(); return Ok(()); }
         if count > MAX_FRAME || frame.last() != Some(&b'\n') {
+            worker_diagnostic("input_failed");
             return Err("invalid worker request frame".into());
         }
-        let request: Request = serde_json::from_slice(&frame).map_err(|e| e.to_string())?;
+        trace::stage("ipc.request_json.begin");
+        let decode_started = trace::enabled().then(std::time::Instant::now);
+        let request: Request = serde_json::from_slice(&frame)
+            .map_err(|e| { worker_diagnostic("input_failed"); e.to_string() })?;
         if request.version != PROTOCOL_VERSION {
+            worker_diagnostic("input_failed");
             return Err("unsupported worker request version".into());
         }
+        let _trace_request = decode_started.map(|started| {
+            let command = match request.command.as_str() {
+                "status" => "status", "capabilities" => "capabilities", "load" => "load", "warmup" => "warmup",
+                "infer" => "infer", "stream_start" => "stream_start", "stream_push" => "stream_push",
+                "stream_finish" => "stream_finish", "stream_cancel" => "stream_cancel", "shutdown" => "shutdown", _ => "unknown",
+            };
+            let stream = if command == "stream_start" { Some(request.id) } else {
+                request.payload["stream_id"].as_str().and_then(|s| Uuid::parse_str(s).ok())
+            };
+            trace::request(request.id, stream, request.payload["packet_index"].as_u64(), command, started)
+        });
+        trace::stage("ipc.request_json.end");
+        let report_phase = match request.command.as_str() {
+            "load" | "warmup" => Some("load_started"),
+            "infer" => Some("infer_started"),
+            "stream_push" => Some("stream_push_started"),
+            "stream_finish" => Some("stream_finish_started"),
+            _ => None,
+        };
+        if let Some(phase) = report_phase { worker_diagnostic(phase); }
+        trace::stage("ipc.dispatch.begin");
         let result = worker.command(&request);
+        trace::stage(if result.is_ok() { "ipc.dispatch.ok" } else { "ipc.dispatch.error" });
+        if result.is_err() { worker_diagnostic("request_rejected"); }
+        if report_phase.is_some() && result.is_ok() { worker_diagnostic("response_started"); }
+        trace::stage("ipc.reply_value.begin");
         let reply = match &result {
             Ok(value) => json!({"version": PROTOCOL_VERSION, "id": request.id, "ok": true, "result": value, "error": null}),
             Err(message) => json!({"version": PROTOCOL_VERSION, "id": request.id, "ok": false, "result": null, "error": message}),
         };
-        serde_json::to_writer(&mut output, &reply).map_err(|e| e.to_string())?;
-        output.write_all(b"\n").and_then(|_| output.flush()).map_err(|e| e.to_string())?;
-        if request.command == "shutdown" && result.is_ok() { return Ok(()); }
+        trace::stage("ipc.reply_value.end");
+        trace::stage("ipc.serialize_write.begin");
+        let written = if trace::enabled() {
+            serde_json::to_writer(TracedReplyWriter { inner: &mut output, writes: 0 }, &reply)
+        } else {
+            serde_json::to_writer(&mut output, &reply)
+        };
+        written.map_err(|e| { worker_diagnostic("output_failed"); e.to_string() })?;
+        trace::stage("ipc.serialize_write.end");
+        trace::stage("ipc.newline.begin");
+        output.write_all(b"\n").map_err(|e| { worker_diagnostic("output_failed"); e.to_string() })?;
+        trace::stage("ipc.newline.end");
+        trace::stage("ipc.flush.begin");
+        output.flush().map_err(|e| { worker_diagnostic("output_failed"); e.to_string() })?;
+        trace::stage("ipc.flush.end");
+        if request.command == "shutdown" && result.is_ok() { trace::finish(); return Ok(()); }
+    }
+}
+
+// Exact, bounded, privacy-safe breadcrumbs. Stdout remains the IPC transport.
+fn worker_diagnostic(marker: &'static str) {
+    use std::sync::{OnceLock, mpsc};
+    static WRITER: OnceLock<Option<mpsc::SyncSender<&'static str>>> = OnceLock::new();
+    if let Some(writer) = WRITER.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel(32);
+        std::thread::Builder::new().name("gigaam-diagnostics".into()).spawn(move || {
+            for marker in receiver {
+                if writeln!(io::stderr().lock(), "NEUROMITA_WORKER_DIAG_V1 {marker}").is_err() { break; }
+            }
+        }).ok().map(|_| sender)
+    }) {
+        // Never block inference when stderr is not drained; diagnostics are best effort.
+        let _ = writer.try_send(marker);
     }
 }

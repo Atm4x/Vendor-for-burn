@@ -1,3 +1,4 @@
+use crate::worker_trace as trace;
 use crate::audio::Features;
 use crate::model::{Config, EncoderModel};
 use crate::weights::Weights;
@@ -219,25 +220,33 @@ impl RnntHead {
         ensure!(batch == 1, "RNN-T decoding expects one encoder sequence");
         ensure!(dim == self.joint.enc.input_dim(), "RNN-T encoder width mismatch");
         if frames == 0 { return Ok((Vec::new(), Vec::new(), 0)); }
+        trace::stage("rnnt.projection.begin");
         let enc_proj = self.joint.enc.apply(encoded.reshape([frames, dim]));
+        trace::stage("rnnt.projection.end");
         let mut ids = Vec::new();
         let mut token_frames = Vec::new();
         let blank = self.classes - 1;
         let end = state.frame_offset.checked_add(frames).context("RNN-T frame offset overflow")?;
         for frame in 0..frames {
+            trace::index("rnnt.frame.begin",frame);
             let enc_frame = enc_proj
                 .clone()
                 .slice([frame..frame + 1, 0..self.joint.enc.output_dim()]);
-            for _ in 0..self.max_symbols_per_step {
+            for symbol in 0..self.max_symbols_per_step {
                 if state.prediction.is_none() {
+                    trace::index("rnnt.predict.begin",symbol);
                     state.prediction = Some(self.predictor.predict(state.last_label, state.hidden.as_ref(), device)?);
+                    trace::index("rnnt.predict.end",symbol);
                 }
                 let (pred, _) = state.prediction.as_ref().unwrap();
+                trace::index("rnnt.joint.begin",symbol);
                 let logits = self.joint.scores(enc_frame.clone(), pred.clone());
-                let values = logits
-                    .into_data()
-                    .try_to_vec::<f32>()
-                    .context("reading RNN-T probabilities")?;
+                trace::index("rnnt.joint.end",symbol);
+                trace::index("rnnt.readback.begin",symbol);
+                let data = logits.into_data();
+                trace::index("rnnt.readback.end",symbol);
+                let values = data.try_to_vec::<f32>().context("reading RNN-T probabilities")?;
+                trace::index("rnnt.readback_decode.end",symbol);
                 let best = values
                     .iter()
                     .enumerate()
@@ -253,6 +262,7 @@ impl RnntHead {
                 state.hidden = state.prediction.take().map(|(_, next)| next);
             }
         }
+        trace::stage("rnnt.frames.end");
         state.frame_offset = end;
         Ok((ids, token_frames, frames))
     }

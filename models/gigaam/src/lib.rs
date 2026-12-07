@@ -8,6 +8,7 @@ pub mod service;
 pub mod text;
 pub mod tokenizer;
 pub mod weights;
+pub mod worker_trace;
 pub mod zapformer;
 
 use anyhow::{Context, Result, bail, ensure};

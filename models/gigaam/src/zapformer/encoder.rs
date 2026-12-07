@@ -1,3 +1,4 @@
+use crate::worker_trace as trace;
 use super::language::LanguageRequest;
 use super::{
     config::{Activation, StackConfig, ZapformerConfig},
@@ -416,9 +417,11 @@ impl Stack {
         let mut bypass = projected.clone()*self.residual_scales[0];
         let mut x = projected*self.input_scale;
         for (i,(layer,cache)) in self.layers.iter().zip(caches).enumerate() {
+            trace::index("encoder.layer.begin",layer_offset+i);
             x = layer.stream(x,cache,geometry);
             if let Some(condition) = condition { x = condition.apply_layer(layer_offset+i,x); }
             bypass = bypass+x.clone()*self.residual_scales[i+1];
+            trace::index("encoder.layer.end",layer_offset+i);
         }
         residual+bypass.reshape([b*t,dim]).matmul(self.proj.clone()).reshape([b,t,width])
     }
@@ -450,27 +453,36 @@ impl ZapformerEncoderStream {
 
     pub(super) fn push_conditioned(&mut self, features: Option<Tensor<3>>, final_packet: bool, condition: Option<&LanguageRequest>) -> Result<Option<Tensor<3>>> {
         ensure!(!self.finished, "encoder stream has already been finalized");
+        trace::stage("encoder.buffer.begin");
         if let Some(features) = features {
             let [batch,time,mel] = features.dims();
             ensure!(batch==1 && mel==self.encoder.config.in_channels && time>0, "invalid streaming feature packet");
             self.pending = Some(with_history(&self.pending,features));
         }
+        trace::stage("encoder.buffer.end");
         let packet_frames = self.chunk.checked_mul(4).context("packet frame count overflow")?;
         let available = self.pending_frames();
         let count = if final_packet {available} else {available/packet_frames*packet_frames};
         if count == 0 {
+            trace::stage("encoder.chunk.waiting");
             self.finished = final_packet;
             return Ok(None);
         }
+        trace::stage("encoder.chunk.prepare.begin");
         let pending = self.pending.take().context("missing pending features")?;
         let mel = pending.dims()[2];
         let mut input = pending.clone().slice([0..1,0..count,0..mel]);
         if count<available { self.pending = Some(pending.slice([0..1,count..available,0..mel])); }
         let padding = (packet_frames-count%packet_frames)%packet_frames;
         if padding>0 { input = input.pad([(0,padding),(0,0)],PadMode::Constant(0.0)); }
+        trace::stage("encoder.chunk.prepare.end");
+        trace::stage("encoder.frontend.begin");
         let (frontend,length) = self.encoder.frontend.forward_stream(input,count,&mut self.frontend)?;
+        trace::stage("encoder.frontend.end");
         let encoder = Arc::clone(&self.encoder);
+        trace::stage("encoder.stack_run.begin");
         let encoded = encoder.stream_chunk(frontend,length,self,condition)?;
+        trace::stage("encoder.stack_run.end");
         self.position = self.position.checked_add(length).context("stream position overflow")?;
         self.finished = final_packet;
         let dim = encoded.dims()[2];
@@ -553,6 +565,7 @@ impl ZapformerEncoder {
         let mask=invalid_mask(&[length],original,&device);
         let mut layer_offset=0;
         for stack in &self.stacks {
+            trace::index("encoder.stack.begin",layer_offset);
             let ds=stack.factor;
             ensure!(original%ds==0,"stream packet is not stack aligned");
             if ds>1 {x=x.mask_fill(mask.clone().unsqueeze_dim::<3>(2),0.0);}
@@ -572,7 +585,9 @@ impl ZapformerEncoder {
                 }
             }
             let geometry=StreamGeometry {offset:past,valid:invalid_mask(&[valid],t,&device).bool_not(),allowed:Tensor::from_data(TensorData::new(values,[1,t,history]),&device),rope:self.ropes[&stack.query_dim].positions(history),keep:state.left/ds,chunk:state.chunk/ds,position:state.position/ds};
+            trace::index("encoder.stack.geometry.end",layer_offset);
             x=stack.stream(x.reshape([b,t,embed*ds]),cache,&geometry,condition,layer_offset).reshape([b,original,embed]);
+            trace::index("encoder.stack.end",layer_offset);
             layer_offset+=stack.layers.len();
         }
         let variance=(x.clone()*x.clone()).mean_dim(2)+self.out_eps*self.out_eps;
