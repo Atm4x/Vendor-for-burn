@@ -55,7 +55,11 @@ impl TrtRuntime {
             workspace_bytes: 512 << 20,
             device_ordinal: libraries.ordinal,
         })?
-        .with_attention_precision(TrtAttentionPrecision::FusedFp16);
+        .with_attention_precision(if speed.is_some() {
+            TrtAttentionPrecision::AttentionFp16
+        } else {
+            TrtAttentionPrecision::FusedFp16
+        });
         Self::new(DynamicTrt::load(factory)?, vocabulary, speed.is_some())
     }
 }

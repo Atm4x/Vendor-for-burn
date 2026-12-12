@@ -1,4 +1,4 @@
-//! F5 v1 FP32 CUDA inference. Only model loading compiles code. Every launch uses
+//! F5 v1 CUDA inference. Only model loading compiles code. Every launch uses
 //! the exact sequence length, including the final partial attention tile.
 use super::trtx_text::TrtChunkKernel;
 use crate::{
@@ -27,7 +27,29 @@ impl Buffer {
         self.ptr() + 4 * index as u64
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CudaPrecision {
+    #[default]
+    Auto,
+    Fp32,
+    MixedFp16,
+}
+
+impl CudaPrecision {
+    fn use_tensor_cores(self, major: i32) -> Result<bool> {
+        match self {
+            Self::Fp32 => Ok(false),
+            Self::Auto => Ok(major >= 8),
+            Self::MixedFp16 if major >= 8 => Ok(true),
+            Self::MixedFp16 => Err(F5Error::InvalidConfiguration(
+                "F5 mixed-fp16 requires CUDA compute capability 8.0 or newer",
+            )),
+        }
+    }
+}
+
 struct Gpu {
+    tensor_cores: bool,
     stream: Arc<CudaStream>,
     kernels: HashMap<&'static str, CudaFunction>,
 }
@@ -51,7 +73,7 @@ macro_rules! launch {
 }
 
 impl Gpu {
-    fn new(index: usize) -> Result<Self> {
+    fn new(index: usize, precision: CudaPrecision) -> Result<Self> {
         let ctx = CudaContext::new(index).map_err(gpu_error)?;
         let stream = ctx.new_stream().map_err(gpu_error)?;
         let (major, minor) = ctx.compute_capability().map_err(gpu_error)?;
@@ -61,8 +83,14 @@ impl Gpu {
             75.. => "compute_75",
             _ => "compute_60",
         };
+        let tensor = precision.use_tensor_cores(major)?;
+        let source = if tensor {
+            concat!(include_str!("kernels.cu"), "\n", include_str!("tensor.cu"))
+        } else {
+            include_str!("kernels.cu")
+        };
         let ptx = compile_ptx_with_opts(
-            include_str!("kernels.cu"),
+            source,
             CompileOptions {
                 arch: Some(arch),
                 ..Default::default()
@@ -90,7 +118,23 @@ impl Gpu {
         ] {
             kernels.insert(name, module.load_function(name).map_err(gpu_error)?);
         }
-        Ok(Self { stream, kernels })
+        if tensor {
+            for name in [
+                "pack16",
+                "norm16",
+                "qkv16",
+                "flash64",
+                "hidden16",
+                "residual16",
+            ] {
+                kernels.insert(name, module.load_function(name).map_err(gpu_error)?);
+            }
+        }
+        Ok(Self {
+            stream,
+            kernels,
+            tensor_cores: tensor,
+        })
     }
     fn upload(&self, x: &[f32]) -> Result<Buffer> {
         self.stream.clone_htod(x).map(Buffer).map_err(gpu_error)
@@ -546,19 +590,36 @@ impl Transformer {
     }
 }
 
+mod tensor;
+
+enum Execution {
+    Full(Transformer),
+    Tensor(tensor::TensorBlock),
+}
+
 struct Block {
-    net: Transformer,
+    net: Execution,
     modulation: Linear,
 }
 impl Block {
     fn load(g: &Gpu, ck: &Checkpoint, i: usize) -> Result<Self> {
         let key = format!("transformer.transformer_blocks.{i}");
+        let net = Transformer::load(g, ck, &key, 1024)?;
+        let net = if g.tensor_cores {
+            Execution::Tensor(tensor::TensorBlock::new(g, net)?)
+        } else {
+            Execution::Full(net)
+        };
         Ok(Self {
-            net: Transformer::load(g, ck, &key, 1024)?,
+            net,
             modulation: Linear::load(g, ck, &format!("{key}.attn_norm.linear"), 1024, 6144)?,
         })
     }
     fn run(&self, g: &Gpu, s: &Scratch, rope: &Rope, params: &Buffer, step: usize) -> Result<()> {
+        let net = match &self.net {
+            Execution::Tensor(block) => return block.run(g, s, rope, params, step),
+            Execution::Full(net) => net,
+        };
         let rows = 2 * rope.frames;
         for stage in 0..2 {
             let offset = step * 6144 + stage * 3072;
@@ -576,9 +637,9 @@ impl Block {
                 1e-6f32
             );
             if stage == 0 {
-                self.net.attn.run(g, rope, 2, s)?;
+                net.attn.run(g, rope, 2, s)?;
             } else {
-                self.net.ff(g, s, rows)?;
+                net.ff(g, s, rows)?;
             }
             launch!(
                 g,
@@ -750,6 +811,7 @@ pub struct DynamicCuda {
 }
 
 impl DynamicCuda {
+    /// Retain the FP32 behavior for callers of the original library entry point.
     pub fn load(
         index: usize,
         dit: &Path,
@@ -757,10 +819,21 @@ impl DynamicCuda {
         speed: Option<&Path>,
         vocab: usize,
     ) -> Result<Self> {
+        Self::load_with_precision(index, dit, vocos, speed, vocab, CudaPrecision::Fp32)
+    }
+
+    pub fn load_with_precision(
+        index: usize,
+        dit: &Path,
+        vocos: &Path,
+        speed: Option<&Path>,
+        vocab: usize,
+        precision: CudaPrecision,
+    ) -> Result<Self> {
         if vocab == 0 || vocab > usize::MAX / 512 - 1 {
             return Err(F5Error::InvalidConfiguration("Invalid vocabulary size"));
         }
-        let gpu = Gpu::new(index)?;
+        let gpu = Gpu::new(index, precision)?;
         let dit = DiT::load(&gpu, &Checkpoint::open(dit)?, vocab)?;
         let vocos = Vocos::load(&gpu, &Checkpoint::open(vocos)?)?;
         let speed = speed

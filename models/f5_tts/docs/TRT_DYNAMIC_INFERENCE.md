@@ -31,6 +31,15 @@ zero padding. The 31-tap grouped convolutions stay native. TensorRT shape
 specialization is disabled on every context. This also avoids retaining
 a second copy of the DiT weights for a different reference.
 
+## Precision by model
+
+Russian keeps FusedFp16. Cross-Lingual now uses AttentionFp16, which also
+casts the operands of the query, key, value and attention output projections
+to FP16. Its feed-forward matrix products stay FP32. The two models share
+the same dynamic shape profiles. See [the comparison with native CUDA](CUDA_TENSOR_CORES.md)
+for updated measurements. The table below describes the earlier FusedFp16
+configuration at `d4fe8a36`.
+
 ## Measurements on Windows, 2026-12-12
 
 RTX 4060, Rust 1.100.0 release worker. The baseline was the same worker at

@@ -7,7 +7,11 @@ builtins. The worker resolves an explicit physical GPU before opening the
 CUDA context. WGPU still uses Burn. See [dynamic TensorRT-RTX inference](TRT_DYNAMIC_INFERENCE.md)
 for the separate TRT implementation and measurements.
 
-## Lifetime and numerics
+The worker now defaults to the [Tensor Core implementation](CUDA_TENSOR_CORES.md)
+on compute capability 8.0 and newer. The FP32 path below remains available
+with `--cuda-precision fp32` and is the default on older CUDA devices.
+
+## FP32 lifetime and numerics
 
 * Load compiles a single CUDA module via NVRTC and uploads the checkpoint.
   All launches take the active frame count. A new voice or text can change

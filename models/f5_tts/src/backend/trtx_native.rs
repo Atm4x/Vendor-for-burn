@@ -286,7 +286,10 @@ fn attention<'a>(
 ) -> Result<Tensor<'a>> {
     let h = shape.heads;
     let head_dim = shape.dim / h;
-    let mixed = precision == TrtAttentionPrecision::MixedFp16;
+    let mixed = matches!(
+        precision,
+        TrtAttentionPrecision::MixedFp16 | TrtAttentionPrecision::AttentionFp16
+    );
     let q = linear_product(net, x, q_weight, mixed)?;
     let k = linear_product(net, x, k_weight, mixed)?;
     let v = linear_product(net, x, v_weight, mixed)?;

@@ -1,7 +1,7 @@
 use f5_tts_native::{
     Result,
     backend::{
-        dynamic_cuda::DynamicCuda,
+        dynamic_cuda::{CudaPrecision, DynamicCuda},
         trtx_text::{
             CrossLingualTextOptions, StandardTextOptions, TrtChunkKernel, TrtVoice,
             synthesize_cross_lingual, synthesize_standard_text,
@@ -25,13 +25,21 @@ pub type CudaRuntime = TextRuntime<DynamicCuda>;
 impl CudaRuntime {
     pub fn load(
         index: usize,
+        precision: CudaPrecision,
         dit: &Path,
         vocos: &Path,
         vocab: &Path,
         speed: Option<&Path>,
     ) -> Result<Self> {
         let vocabulary = Vocabulary::from_path(vocab)?;
-        let engines = DynamicCuda::load(index, dit, vocos, speed, vocabulary.size())?;
+        let engines = DynamicCuda::load_with_precision(
+            index,
+            dit,
+            vocos,
+            speed,
+            vocabulary.size(),
+            precision,
+        )?;
         Self::new(engines, vocabulary, speed.is_some())
     }
 }

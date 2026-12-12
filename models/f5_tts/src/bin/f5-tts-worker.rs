@@ -1,5 +1,6 @@
 use burn::tensor::Device;
 use f5_tts_native::{
+    backend::dynamic_cuda::CudaPrecision,
     cfm::SamplingConfig,
     hyphenation::EnglishHyphenator,
     pipeline::{CrossLingualF5Runtime, CrossLingualGenerateOptions, StandardF5Runtime},
@@ -28,7 +29,7 @@ const RATE: usize = 24_000;
 #[path = "f5-tts-worker/text.rs"]
 mod text;
 enum Backend {
-    Cuda(usize),
+    Cuda(usize, CudaPrecision),
     CubeCl(Device),
     #[cfg(feature = "tensorrt-api")]
     Trt(trt::Libraries),
@@ -121,9 +122,10 @@ impl Worker {
                     return Err("model is already loaded".into());
                 }
                 let runtime = match &self.execution {
-                    Backend::Cuda(index) => Runtime::Cuda(Box::new(
+                    Backend::Cuda(index, precision) => Runtime::Cuda(Box::new(
                         text::CudaRuntime::load(
                             *index,
+                            *precision,
                             &self.dit,
                             &self.vocos,
                             &self.vocab,
@@ -191,7 +193,7 @@ impl Worker {
                     },
                 )?;
                 match &self.execution {
-                    Backend::Cuda(_) => {}
+                    Backend::Cuda(..) => {}
                     Backend::CubeCl(device) => device.sync().map_err(|error| error.to_string())?,
                     #[cfg(feature = "tensorrt-api")]
                     Backend::Trt(_) => {}
@@ -313,12 +315,16 @@ fn run() -> Result<(), String> {
                 .map_err(|e| e.to_string())
         })
         .transpose()?;
+    let cuda_precision = options.remove("--cuda-precision");
     let mut take = |name: &str| {
         options
             .remove(name)
             .ok_or_else(|| format!("missing {name}"))
     };
     let backend = take("--backend")?;
+    if backend != "cuda" && cuda_precision.is_some() {
+        return Err("--cuda-precision requires --backend cuda".into());
+    }
     let model_id = take("--model-id")?;
     let speed = match model_id.as_str() {
         "f5_tts_ru" => None,
@@ -333,6 +339,12 @@ fn run() -> Result<(), String> {
                 .transpose()
                 .map_err(|e| e.to_string())?
                 .map_or(0, |gpu| gpu.device),
+            match cuda_precision.as_deref() {
+                None | Some("auto") => CudaPrecision::Auto,
+                Some("fp32") => CudaPrecision::Fp32,
+                Some("mixed-fp16") => CudaPrecision::MixedFp16,
+                Some(other) => return Err(format!("unsupported CUDA precision: {other}")),
+            },
         ),
         "wgpu" => Backend::CubeCl(if let Some(id) = gpu_id {
             gpu_device_resolver::resolve_burn(

@@ -81,6 +81,8 @@ pub enum TrtAttentionPrecision {
     Fp32,
     /// Cast Q, K and V to FP16 for fused attention. Projections, residuals and weights stay FP32.
     FusedFp16,
+    /// Use tensor cores for attention projections. Preserve both FFN products in FP32.
+    AttentionFp16,
     /// Fuse attention and use FP16 matrix products in the DiT projections.
     MixedFp16,
 }
