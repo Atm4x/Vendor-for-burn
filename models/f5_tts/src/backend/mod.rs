@@ -26,8 +26,10 @@ pub mod trtx_session;
 #[cfg(any(feature = "tensorrt-api", feature = "tensorrt-mock"))]
 pub mod trtx_cuda;
 
-#[cfg(any(feature = "tensorrt-api", feature = "tensorrt-mock"))]
+#[cfg(any(feature = "tensorrt-api", feature = "worker"))]
 pub mod trtx_text;
+#[cfg(feature = "worker")]
+pub mod dynamic_cuda;
 
 #[cfg(any(feature = "tensorrt-api", feature = "tensorrt-mock"))]
 pub mod trtx_worker;

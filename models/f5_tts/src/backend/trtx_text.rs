@@ -1,5 +1,4 @@
-//! F5-specific text and voice orchestration for TensorRT-RTX. Graph selection
-//! is delegated to a prewarmed shape-specific kernel; there is no CubeCL fallback.
+//! Text and voice orchestration shared by the TensorRT and dynamic CUDA executors.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -16,6 +15,7 @@ use crate::{
     vocab::Vocabulary,
 };
 
+#[cfg(feature = "tensorrt-api")]
 use super::trtx_session::{CudaTransport, SynthesisInputs, TrtExecutor, TrtF5Session};
 
 pub trait TrtKernelFactory {
@@ -326,6 +326,16 @@ impl TrtChunkKernel for TrtWarmBank {
 }
 
 pub trait TrtChunkKernel {
+    /// Resolve any minimum length before consuming the shared RNG stream.
+    fn target_frames(
+        &self,
+        _reference: &ReferenceAudio,
+        _tokens: usize,
+        requested: usize,
+    ) -> Result<usize> {
+        Ok(requested)
+    }
+
     fn edit_speech(
         &mut self,
         _plan: &SpeechEditPlan,
@@ -427,6 +437,7 @@ pub trait TrtChunkKernel {
     fn predict_reference_speed(&mut self, reference: &ReferenceAudio) -> Result<f32>;
 }
 
+#[cfg(feature = "tensorrt-api")]
 impl<I: CudaTransport, E: TrtExecutor> TrtChunkKernel for TrtF5Session<I, E> {
     fn edit_speech(
         &mut self,
@@ -618,6 +629,7 @@ fn generate_chunk<K: TrtChunkKernel>(
     rng: &mut StandardNormal,
     sampling: SamplingConfig,
 ) -> Result<Vec<f32>> {
+    let frames = kernel.target_frames(reference, tokens.len(), frames)?;
     let count = frames
         .checked_mul(100)
         .ok_or(F5Error::InvalidShape("F5 noise length overflow"))?;
@@ -668,15 +680,15 @@ pub fn synthesize_standard_text_with_sample_mode<K: TrtChunkKernel, P: PinyinPro
     let mut waves = Vec::with_capacity(plans.len());
     for chunk in plans {
         let tokens = frontend.standard_tokens(reference.transcript, &chunk.text)?;
-        let count = chunk
-            .total_frames
+        let frames = kernel.target_frames(reference.audio, tokens.len(), chunk.total_frames)?;
+        let count = frames
             .checked_mul(100)
             .ok_or(F5Error::InvalidShape("Noise size overflow"))?;
         let noise = rng.sample_vec(count)?;
         waves.push(kernel.synthesize_chunk_with_sample_mode(
             reference.audio,
             &tokens,
-            chunk.total_frames,
+            frames,
             &noise,
             options.sampling,
             method,
@@ -734,16 +746,16 @@ pub fn synthesize_standard_text_with_spectrogram_and_sample_mode<
     let mut spectra = Vec::with_capacity(plans.len());
     for chunk in plans {
         let tokens = frontend.standard_tokens(reference.transcript, &chunk.text)?;
+        let frames = kernel.target_frames(reference.audio, tokens.len(), chunk.total_frames)?;
         let noise = rng.sample_vec(
-            chunk
-                .total_frames
+            frames
                 .checked_mul(100)
                 .ok_or(F5Error::InvalidShape("Noise size overflow"))?,
         )?;
         let output = kernel.synthesize_chunk_with_spectrogram_and_sample_mode(
             reference.audio,
             &tokens,
-            chunk.total_frames,
+            frames,
             &noise,
             options.sampling,
             method,
@@ -813,15 +825,15 @@ pub fn stream_standard_text_with_sample_mode<K: TrtChunkKernel, P: PinyinProvide
     let mut rng = StandardNormal::new(options.seed);
     for chunk in plans {
         let tokens = frontend.standard_tokens(reference.transcript, &chunk.text)?;
-        let count = chunk
-            .total_frames
+        let frames = kernel.target_frames(reference.audio, tokens.len(), chunk.total_frames)?;
+        let count = frames
             .checked_mul(100)
             .ok_or(F5Error::InvalidShape("Noise size overflow"))?;
         let noise = rng.sample_vec(count)?;
         let wave = kernel.synthesize_chunk_with_sample_mode(
             reference.audio,
             &tokens,
-            chunk.total_frames,
+            frames,
             &noise,
             options.sampling,
             method,

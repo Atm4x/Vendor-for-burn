@@ -234,7 +234,7 @@ impl VocosDecoder {
             ));
         }
         let head = self.spectrogram_parameters(mel)?;
-        let [_, frames, bands] = head.dims();
+        let [_, _, bands] = head.dims();
         if bands != 1026 {
             return Err(F5Error::InvalidShape(
                 "Vocos head requires 1026 spectral parameters",
@@ -245,28 +245,40 @@ impl VocosDecoder {
             .into_data()
             .try_to_vec::<f32>()
             .map_err(|e| F5Error::ModelExecution(format!("Vocos head download failed: {e}")))?;
-        let mut real = vec![0.0; frames * 513];
-        let mut imag = vec![0.0; frames * 513];
-        for frame in 0..frames {
-            for bin in 0..513 {
-                let base = frame * 1026;
-                let magnitude = values[base + bin].exp();
-                let phase = values[base + 513 + bin];
-                if !magnitude.is_finite() || !phase.is_finite() {
-                    return Err(F5Error::ModelExecution(
-                        "Vocos emitted invalid spectrum".to_string(),
-                    ));
-                }
-                real[frame * 513 + bin] = magnitude * phase.cos();
-                imag[frame * 513 + bin] = magnitude * phase.sin();
-            }
-        }
-        let mut wave = self.istft.reconstruct(&real, &imag)?;
-        for sample in &mut wave {
-            *sample *= restoration_gain;
-        }
-        Ok(wave)
+        waveform(&self.istft, &values, restoration_gain)
     }
+}
+
+pub(crate) fn waveform(istft: &IStft, values: &[f32], restoration_gain: f32) -> Result<Vec<f32>> {
+    if values.is_empty()
+        || !values.len().is_multiple_of(1026)
+        || !restoration_gain.is_finite()
+        || restoration_gain < 0.
+    {
+        return Err(F5Error::InvalidShape("Invalid Vocos spectrum or gain"));
+    }
+    let frames = values.len() / 1026;
+    let mut real = vec![0.0; frames * 513];
+    let mut imag = vec![0.0; frames * 513];
+    for frame in 0..frames {
+        for bin in 0..513 {
+            let base = frame * 1026;
+            let magnitude = values[base + bin].exp();
+            let phase = values[base + 513 + bin];
+            if !magnitude.is_finite() || !phase.is_finite() {
+                return Err(F5Error::ModelExecution(
+                    "Vocos emitted invalid spectrum".to_string(),
+                ));
+            }
+            real[frame * 513 + bin] = magnitude * phase.cos();
+            imag[frame * 513 + bin] = magnitude * phase.sin();
+        }
+    }
+    let mut wave = istft.reconstruct(&real, &imag)?;
+    for sample in &mut wave {
+        *sample *= restoration_gain;
+    }
+    Ok(wave)
 }
 
 #[cfg(all(test, feature = "cubecl-cpu"))]

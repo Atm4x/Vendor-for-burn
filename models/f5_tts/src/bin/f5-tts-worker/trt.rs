@@ -1,22 +1,15 @@
-use std::{path::Path, path::PathBuf, sync::Arc};
-
+use super::text::TextRuntime;
 use f5_tts_native::{
     Result,
     backend::{
         trtx_cuda::CudaRuntimeIo,
         trtx_factory::{TrtAttentionPrecision, TrtDirectFactory, TrtModelFiles},
-        trtx_text::{
-            CrossLingualTextOptions, StandardTextOptions, TrtKernelFactory, TrtVoice, TrtWarmBank,
-            synthesize_cross_lingual, synthesize_standard_text,
-        },
+        trtx_text::{TrtKernelFactory, TrtWarmBank},
     },
-    cfm::SamplingConfig,
-    hyphenation::EnglishHyphenator,
-    pinyin::ChinesePinyin,
-    reference::ReferenceAudio,
     vocab::Vocabulary,
 };
 use native_worker_ipc::runtime::configure_native_libraries;
+use std::path::{Path, PathBuf};
 
 pub struct Libraries {
     pub tensorrt: PathBuf,
@@ -24,13 +17,7 @@ pub struct Libraries {
     pub ordinal: usize,
 }
 
-pub struct TrtRuntime {
-    engines: TrtWarmBank,
-    vocabulary: Vocabulary,
-    pinyin: Arc<ChinesePinyin>,
-    cross_lingual: bool,
-}
-
+pub type TrtRuntime = TextRuntime<TrtWarmBank>;
 impl TrtRuntime {
     pub fn load(
         libraries: &Libraries,
@@ -70,57 +57,10 @@ impl TrtRuntime {
         })?
         .with_attention_precision(TrtAttentionPrecision::FusedFp16);
         factory.validate_model()?;
-        Ok(Self {
-            engines: TrtWarmBank::with_factory(Box::new(factory), 2)?,
+        Self::new(
+            TrtWarmBank::with_factory(Box::new(factory), 2)?,
             vocabulary,
-            pinyin: Arc::new(ChinesePinyin::bundled()?),
-            cross_lingual: speed.is_some(),
-        })
-    }
-
-    pub fn synthesize(
-        &mut self,
-        reference: &ReferenceAudio,
-        reference_text: &str,
-        text: &str,
-        seed: u64,
-        sampling: SamplingConfig,
-    ) -> Result<Vec<f32>> {
-        if self.cross_lingual {
-            let english = EnglishHyphenator::us_english()?;
-            synthesize_cross_lingual(
-                &mut self.engines,
-                reference,
-                text,
-                &self.vocabulary,
-                self.pinyin.clone(),
-                &english,
-                CrossLingualTextOptions {
-                    user_speed: 1.0,
-                    fixed_seconds: None,
-                    cross_fade_seconds: 0.15,
-                    seed,
-                    sampling,
-                },
-            )
-        } else {
-            synthesize_standard_text(
-                &mut self.engines,
-                TrtVoice {
-                    audio: reference,
-                    transcript: reference_text,
-                },
-                text,
-                &self.vocabulary,
-                self.pinyin.clone(),
-                StandardTextOptions {
-                    speed: 1.0,
-                    fixed_seconds: None,
-                    cross_fade_seconds: 0.15,
-                    seed,
-                    sampling,
-                },
-            )
-        }
+            speed.is_some(),
+        )
     }
 }

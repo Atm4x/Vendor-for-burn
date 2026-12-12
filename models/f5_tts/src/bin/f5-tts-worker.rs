@@ -25,13 +25,17 @@ mod trt;
 
 const RATE: usize = 24_000;
 
+#[path = "f5-tts-worker/text.rs"]
+mod text;
 enum Backend {
+    Cuda(usize),
     CubeCl(Device),
     #[cfg(feature = "tensorrt-api")]
     Trt(trt::Libraries),
 }
 
 enum Runtime {
+    Cuda(Box<text::CudaRuntime>),
     Russian(Box<StandardF5Runtime>),
     CrossLingual(Box<CrossLingualF5Runtime>),
     #[cfg(feature = "tensorrt-api")]
@@ -48,6 +52,9 @@ impl Runtime {
         sampling: SamplingConfig,
     ) -> Result<Vec<f32>, String> {
         match self {
+            Self::Cuda(runtime) => {
+                runtime.synthesize(reference, reference_text, text, seed, sampling)
+            }
             #[cfg(feature = "tensorrt-api")]
             Self::Trt(runtime) => {
                 runtime.synthesize(reference, reference_text, text, seed, sampling)
@@ -114,6 +121,16 @@ impl Worker {
                     return Err("model is already loaded".into());
                 }
                 let runtime = match &self.execution {
+                    Backend::Cuda(index) => Runtime::Cuda(Box::new(
+                        text::CudaRuntime::load(
+                            *index,
+                            &self.dit,
+                            &self.vocos,
+                            &self.vocab,
+                            self.speed.as_deref(),
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )),
                     Backend::CubeCl(device) => {
                         let runtime = if let Some(speed) = &self.speed {
                             CrossLingualF5Runtime::load(
@@ -174,6 +191,7 @@ impl Worker {
                     },
                 )?;
                 match &self.execution {
+                    Backend::Cuda(_) => {}
                     Backend::CubeCl(device) => device.sync().map_err(|error| error.to_string())?,
                     #[cfg(feature = "tensorrt-api")]
                     Backend::Trt(_) => {}
@@ -288,7 +306,13 @@ fn run() -> Result<(), String> {
             return Err(format!("duplicate option {flag}"));
         }
     }
-    let gpu_id = options.remove("--gpu-id").map(|raw| raw.parse::<gpu_device_resolver::GpuId>().map_err(|e| e.to_string())).transpose()?;
+    let gpu_id = options
+        .remove("--gpu-id")
+        .map(|raw| {
+            raw.parse::<gpu_device_resolver::GpuId>()
+                .map_err(|e| e.to_string())
+        })
+        .transpose()?;
     let mut take = |name: &str| {
         options
             .remove(name)
@@ -303,14 +327,34 @@ fn run() -> Result<(), String> {
     };
     runtime_options.configure(if backend == "trt" { "cuda" } else { &backend })?;
     let execution = match backend.as_str() {
-        "cuda" | "wgpu" => Backend::CubeCl(if let Some(id) = gpu_id {
-            gpu_device_resolver::resolve_burn(backend.parse::<gpu_device_resolver::Backend>().map_err(|e| e.to_string())?, id).map_err(|e| e.to_string())?.device
-        } else if backend == "cuda" { Device::cuda(0) } else { Device::wgpu(Default::default()) }),
+        "cuda" => Backend::Cuda(
+            gpu_id
+                .map(gpu_device_resolver::resolve_cuda_ordinal)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .map_or(0, |gpu| gpu.device),
+        ),
+        "wgpu" => Backend::CubeCl(if let Some(id) = gpu_id {
+            gpu_device_resolver::resolve_burn(
+                backend
+                    .parse::<gpu_device_resolver::Backend>()
+                    .map_err(|e| e.to_string())?,
+                id,
+            )
+            .map_err(|e| e.to_string())?
+            .device
+        } else {
+            Device::wgpu(Default::default())
+        }),
         #[cfg(feature = "tensorrt-api")]
         "trt" => Backend::Trt(trt::Libraries {
             tensorrt: absolute_path(Path::new(&take("--trt-dll")?), false)?,
             cuda: absolute_path(Path::new(&take("--cuda-runtime-dll")?), false)?,
-            ordinal: gpu_id.map(gpu_device_resolver::resolve_cuda_ordinal).transpose().map_err(|e| e.to_string())?.map_or(0, |gpu| gpu.device),
+            ordinal: gpu_id
+                .map(gpu_device_resolver::resolve_cuda_ordinal)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .map_or(0, |gpu| gpu.device),
         }),
         #[cfg(not(feature = "tensorrt-api"))]
         "trt" => return Err("this executable was built without worker-trt".into()),

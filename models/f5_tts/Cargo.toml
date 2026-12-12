@@ -18,7 +18,7 @@ cubecl-cuda-fp16 = ["cubecl-cuda", "burn/autotune", "burn/fusion"]
 cubecl-wgpu = ["dep:burn", "burn/wgpu"]
 tensorrt-api = ["dep:trtx", "dep:libloading", "gpu-device-resolver?/trt"]
 tensorrt-mock = ["tensorrt-api", "trtx/mock"]
-worker = ["cubecl-cuda-fp16", "cubecl-wgpu", "dep:native-worker-ipc", "dep:hound", "dep:serde", "dep:gpu-device-resolver"]
+worker = ["dep:cudarc", "gpu-device-resolver/trt", "cubecl-cuda-fp16", "cubecl-wgpu", "dep:native-worker-ipc", "dep:hound", "dep:serde", "dep:gpu-device-resolver"]
 worker-trt = ["worker", "tensorrt-api", "gpu-device-resolver/trt"]
 
 [[bin]]
@@ -27,6 +27,7 @@ path = "src/bin/f5-tts-worker.rs"
 required-features = ["worker"]
 
 [dependencies]
+cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "fallback-dynamic-loading", "cuda-version-from-build-system", "fallback-latest"], optional = true }
 serde_json = "1"
 libloading = { version = "=0.8.9", optional = true }
 jieba-rs = "=0.11.0"
