@@ -21,13 +21,21 @@ fn half<'a>(
     input: Tensor<'a>,
     start_batch: usize,
     batch: usize,
-    frames: usize,
+    frames: i64,
     channels: usize,
 ) -> Result<Tensor<'a>> {
+    if frames == -1 {
+        return super::trtx_dynamic::gather(
+            net,
+            input,
+            0,
+            (start_batch..start_batch + batch).map(|i| i as i32),
+        );
+    }
     net.add_slice(
         &input,
         &[dims(start_batch), 0, 0],
-        &[dims(batch), dims(frames), dims(channels)],
+        &[dims(batch), frames, dims(channels)],
         &[1, 1, 1],
     )
     .map_err(fail)?
@@ -55,6 +63,7 @@ pub fn build_serialized_cfm_step(
         backbone,
         workspace_bytes,
         TrtAttentionPrecision::Fp32,
+        false,
     )
 }
 
@@ -65,6 +74,7 @@ pub(super) fn build_serialized_cfm_step_with_attention(
     backbone: &TrtBackboneWeights,
     workspace_bytes: usize,
     precision: TrtAttentionPrecision,
+    dynamic: bool,
 ) -> Result<Vec<u8>> {
     let s = input.shape;
     s.validate()?;
@@ -79,26 +89,26 @@ pub(super) fn build_serialized_cfm_step_with_attention(
         ));
     }
     let b = s.backbone.batch / 2;
-    let f = s.backbone.frames;
+    let f = if dynamic { -1 } else { dims(s.backbone.frames) };
     let c = s.backbone.mel_channels;
     let mut builder = Builder::new(logger).map_err(fail)?;
     let mut net = builder
         .create_network(trtx::builder::network_flags::EXPLICIT_BATCH)
         .map_err(fail)?;
     let state = net
-        .add_input("state", DataType::kFLOAT, &[dims(b), dims(f), dims(c)])
+        .add_input("state", DataType::kFLOAT, &[dims(b), f, dims(c)])
         .map_err(fail)?;
     let base_state = net
-        .add_input("base_state", DataType::kFLOAT, &[dims(b), dims(f), dims(c)])
+        .add_input("base_state", DataType::kFLOAT, &[dims(b), f, dims(c)])
         .map_err(fail)?;
     let condition = net
-        .add_input("condition", DataType::kFLOAT, &[dims(b), dims(f), dims(c)])
+        .add_input("condition", DataType::kFLOAT, &[dims(b), f, dims(c)])
         .map_err(fail)?;
     let token_ids = net
-        .add_input("tokens", DataType::kINT32, &[dims(2 * b), dims(f)])
+        .add_input("tokens", DataType::kINT32, &[dims(2 * b), f])
         .map_err(fail)?;
     let text_mask = net
-        .add_input("text_mask", DataType::kINT32, &[dims(2 * b), dims(f)])
+        .add_input("text_mask", DataType::kINT32, &[dims(2 * b), f])
         .map_err(fail)?;
     let sincos = net
         .add_input("sincos", DataType::kFLOAT, &[dims(2 * b), 256])
@@ -111,7 +121,7 @@ pub(super) fn build_serialized_cfm_step_with_attention(
         .add_input("restore", DataType::kFLOAT, &[1])
         .map_err(fail)?;
     let reference_mask = net
-        .add_input("reference_mask", DataType::kFLOAT, &[dims(b), dims(f), 1])
+        .add_input("reference_mask", DataType::kFLOAT, &[dims(b), f, 1])
         .map_err(fail)?;
 
     let state_doubled = duplicate(&mut net, state)?;
@@ -147,6 +157,21 @@ pub(super) fn build_serialized_cfm_step_with_attention(
     updated.set_name(&mut net, "next_state").map_err(fail)?;
     net.mark_output(&updated);
     let mut config = builder.create_config().map_err(fail)?;
+    if dynamic {
+        for tensor in [
+            state,
+            base_state,
+            condition,
+            token_ids,
+            text_mask,
+            reference_mask,
+        ] {
+            tensor
+                .set_dimension_name(&mut net, 1, "frames")
+                .map_err(fail)?;
+        }
+        super::trtx_dynamic::Graph::Cfm.configure(&mut builder, &mut config)?;
+    }
     config.set_memory_pool_limit(MemoryPoolType::kWORKSPACE, workspace_bytes);
     let image = builder
         .build_serialized_network(&mut net, &mut config)

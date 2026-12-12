@@ -36,3 +36,5 @@ pub mod trtx_worker;
 
 #[cfg(any(feature = "tensorrt-api", feature = "tensorrt-mock"))]
 pub mod trtx_factory;
+#[cfg(feature = "tensorrt-api")]
+pub mod trtx_dynamic;

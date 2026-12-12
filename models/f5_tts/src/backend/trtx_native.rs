@@ -233,44 +233,44 @@ fn layer_norm<'a>(net: &mut NetworkDefinition<'a>, x: Tensor<'a>) -> Result<Tens
     binary(net, centered, root, Ew::kDIV)
 }
 
-pub(super) fn rope<'a>(
-    net: &mut NetworkDefinition<'a>,
-    x: Tensor<'a>,
-    shape: BackboneShape,
-) -> Result<Tensor<'a>> {
-    let head_dim = shape.dim / shape.heads;
-    let half = head_dim / 2;
-    let (cosine, sine) = crate::rotary::adjacent_pair_coefficients(shape.frames, head_dim);
-    let coeff_shape = [1, 1, dims(shape.frames), dims(head_dim)];
-    let c = constant(net, &coeff_shape, &cosine)?;
-    let s = constant(net, &coeff_shape, &sine)?;
-    let size = [
-        dims(shape.batch),
-        dims(shape.heads),
-        dims(shape.frames),
-        dims(half),
-    ];
-    let even = net
-        .add_slice(&x, &[0, 0, 0, 0], &size, &[1, 1, 1, 2])
-        .map_err(fail)?
-        .output(net, 0)
-        .map_err(fail)?;
-    let odd = net
-        .add_slice(&x, &[0, 0, 0, 1], &size, &[1, 1, 1, 2])
-        .map_err(fail)?
-        .output(net, 0)
-        .map_err(fail)?;
-    let lanes = [size[0], size[1], size[2], size[3], 1];
-    let negative_odd = unary(net, odd, UnaryOperation::kNEG)?;
-    let negative_odd = reshape(net, negative_odd, &lanes)?;
-    let even = reshape(net, even, &lanes)?;
-    let mut concat = net.add_concatenation(&[&negative_odd, &even]).map_err(fail)?;
-    concat.set_axis(net, 4);
-    let rotated = concat.output(net, 0).map_err(fail)?;
-    let rotated = reshape(net, rotated, &[size[0], size[1], size[2], dims(head_dim)])?;
-    let first = binary(net, x, c, Ew::kPROD)?;
-    let second = binary(net, rotated, s, Ew::kPROD)?;
-    binary(net, first, second, Ew::kSUM)
+pub(super) struct Rotary<'a> {
+    cosine: Tensor<'a>,
+    sine: Tensor<'a>,
+    width: usize,
+}
+
+impl<'a> Rotary<'a> {
+    pub(super) fn new(
+        net: &mut NetworkDefinition<'a>,
+        x: Tensor<'a>,
+        shape: BackboneShape,
+    ) -> Result<Self> {
+        let positions = super::trtx_dynamic::Positions::new(net, x, shape.frames)?;
+        let width = shape.dim / shape.heads;
+        let (cosine, mut sine) = crate::rotary::adjacent_pair_coefficients(positions.count, width);
+        for value in sine.iter_mut().step_by(2) {
+            *value = -*value;
+        }
+        let cosine = positions.table(net, width, &cosine)?;
+        let sine = positions.table(net, width, &sine)?;
+        Ok(Self {
+            cosine,
+            sine,
+            width,
+        })
+    }
+
+    pub(super) fn apply(
+        &self,
+        net: &mut NetworkDefinition<'a>,
+        x: Tensor<'a>,
+    ) -> Result<Tensor<'a>> {
+        let rotated =
+            super::trtx_dynamic::gather(net, x, 3, (0..self.width as i32).map(|i| i ^ 1))?;
+        let first = binary(net, x, self.cosine, Ew::kPROD)?;
+        let second = binary(net, rotated, self.sine, Ew::kPROD)?;
+        binary(net, first, second, Ew::kSUM)
+    }
 }
 
 fn attention<'a>(
@@ -278,6 +278,7 @@ fn attention<'a>(
     x: Tensor<'a>,
     shape: BackboneShape,
     precision: TrtAttentionPrecision,
+    rope: &Rotary<'a>,
     q_weight: &TrtLinear,
     k_weight: &TrtLinear,
     v_weight: &TrtLinear,
@@ -289,40 +290,13 @@ fn attention<'a>(
     let q = linear_product(net, x, q_weight, mixed)?;
     let k = linear_product(net, x, k_weight, mixed)?;
     let v = linear_product(net, x, v_weight, mixed)?;
-    let q = reshape(
-        net,
-        q,
-        &[
-            dims(shape.batch),
-            dims(shape.frames),
-            dims(h),
-            dims(head_dim),
-        ],
-    )?;
+    let q = reshape(net, q, &[dims(shape.batch), -1, dims(h), dims(head_dim)])?;
     let q = permute(net, q, &[0, 2, 1, 3])?;
-    let q = rope(net, q, shape)?;
-    let k = reshape(
-        net,
-        k,
-        &[
-            dims(shape.batch),
-            dims(shape.frames),
-            dims(h),
-            dims(head_dim),
-        ],
-    )?;
+    let q = rope.apply(net, q)?;
+    let k = reshape(net, k, &[dims(shape.batch), -1, dims(h), dims(head_dim)])?;
     let k = permute(net, k, &[0, 2, 1, 3])?;
-    let k = rope(net, k, shape)?;
-    let v = reshape(
-        net,
-        v,
-        &[
-            dims(shape.batch),
-            dims(shape.frames),
-            dims(h),
-            dims(head_dim),
-        ],
-    )?;
+    let k = rope.apply(net, k)?;
+    let v = reshape(net, v, &[dims(shape.batch), -1, dims(h), dims(head_dim)])?;
     let v = permute(net, v, &[0, 2, 1, 3])?;
     let scale = scalar(net, 1.0 / (head_dim as f32).sqrt())?;
     let q = binary(net, q, scale, Ew::kPROD)?;
@@ -351,11 +325,7 @@ fn attention<'a>(
         result = cast(net, result, DataType::kFLOAT)?;
     }
     let result = permute(net, result, &[0, 2, 1, 3])?;
-    let result = reshape(
-        net,
-        result,
-        &[dims(shape.batch), dims(shape.frames), dims(shape.dim)],
-    )?;
+    let result = reshape(net, result, &[dims(shape.batch), -1, dims(shape.dim)])?;
     linear_product(net, result, out_weight, mixed)
 }
 
@@ -381,6 +351,7 @@ pub(super) fn backbone_graph<'a>(
     let shape = weights.shape;
     let mixed = precision == TrtAttentionPrecision::MixedFp16;
     let t = silu(net, t)?;
+    let rope = Rotary::new(net, x, shape)?;
     let mut x = x;
     for block in &weights.blocks {
         let params = linear(net, t, &block.modulation)?;
@@ -398,6 +369,7 @@ pub(super) fn backbone_graph<'a>(
             attn_input,
             shape,
             precision,
+            &rope,
             &block.query,
             &block.key,
             &block.value,

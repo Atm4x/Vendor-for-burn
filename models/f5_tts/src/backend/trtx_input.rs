@@ -187,19 +187,92 @@ pub(super) fn mish<'a>(net: &mut NetworkDefinition<'a>, x: Tensor<'a>) -> Result
     binary(net, x, tanh, Ew::kPROD)
 }
 
+/// cuDNN specializes depthwise convolution by sequence length even when TRT
+/// specialization is disabled. Seven shifted channel products keep T symbolic.
+fn dynamic_short_conv<'a>(
+    net: &mut NetworkDefinition<'a>,
+    input: Tensor<'a>,
+    w: &TrtConv1d,
+) -> Result<Tensor<'a>> {
+    let shape = net
+        .add_shape(&input)
+        .map_err(fail)?
+        .output(net, 0)
+        .map_err(fail)?;
+    let batch = input.dimensions(net).map_err(fail)?[0];
+    let radius = w.kernel / 2;
+    let padding = constant(
+        net,
+        &[batch, dims(radius), dims(w.input)],
+        &vec![0.0; batch as usize * radius * w.input],
+    )?;
+    let mut pad = net
+        .add_concatenation(&[&padding, &input, &padding])
+        .map_err(fail)?;
+    pad.set_axis(net, 1);
+    let padded = pad.output(net, 0).map_err(fail)?;
+    let mut taps = Vec::with_capacity(w.kernel);
+    for tap in 0..w.kernel {
+        let mut view = net
+            .add_slice(&padded, &[0, dims(tap), 0], &[1, 1, 1], &[1, 1, 1])
+            .map_err(fail)?;
+        view.set_input(net, 2, &shape).map_err(fail)?;
+        taps.push(view.output(net, 0).map_err(fail)?);
+    }
+    if w.groups == 1 {
+        let mut patches = net
+            .add_concatenation(&taps.iter().collect::<Vec<_>>())
+            .map_err(fail)?;
+        patches.set_axis(net, 2);
+        let patches = patches.output(net, 0).map_err(fail)?;
+        return linear(net, patches, &patch_projection(w));
+    }
+    let channels = [1, 1, dims(w.input)];
+    let mut sum = constant(net, &channels, &w.bias)?;
+    for (tap, shifted) in taps.into_iter().enumerate() {
+        let weights = w
+            .weights
+            .chunks_exact(w.kernel)
+            .map(|filter| filter[tap])
+            .collect::<Vec<_>>();
+        let weight = constant(net, &channels, &weights)?;
+        let product = binary(net, shifted, weight, Ew::kPROD)?;
+        sum = binary(net, sum, product, Ew::kSUM)?;
+    }
+    Ok(sum)
+}
+
+/// The patch axis is [tap, input channel], while checkpoints use [output, input, tap].
+fn patch_projection(w: &TrtConv1d) -> TrtLinear {
+    let width = w.input * w.kernel;
+    let mut weights = Vec::with_capacity(w.weights.len());
+    for filter in w.weights.chunks_exact(width) {
+        for tap in 0..w.kernel {
+            weights.extend(filter.iter().skip(tap).step_by(w.kernel).copied());
+        }
+    }
+    TrtLinear {
+        input: width,
+        output: w.output,
+        weights,
+        bias: w.bias.clone(),
+    }
+}
+
 pub(super) fn conv1d<'a>(
     net: &mut NetworkDefinition<'a>,
     input: Tensor<'a>,
     w: &TrtConv1d,
     batch: usize,
-    frames: usize,
 ) -> Result<Tensor<'a>> {
+    if w.kernel == 7
+        && (w.groups == 1 || (w.groups == w.input && w.output == w.input))
+        && input.dimensions(net).map_err(fail)?[1] == -1
+    {
+        return dynamic_short_conv(net, input, w);
+    }
     let transposed = permute(net, input, &[0, 2, 1])?;
-    let x = reshape(
-        net,
-        transposed,
-        &[dims(batch), dims(w.input), dims(frames), 1],
-    )?;
+    let x = reshape(net, transposed, &[dims(batch), dims(w.input), -1, 1])?;
     let raw = w.weights.iter().flat_map(|v| v.to_le_bytes()).collect();
     let bias_raw = w.bias.iter().flat_map(|v| v.to_le_bytes()).collect();
     let kernel = trtx::network::OwnedWeights {
@@ -228,7 +301,7 @@ pub(super) fn conv1d<'a>(
     layer.set_num_groups(net, w.groups as i64);
     layer.set_padding(net, &[(w.kernel / 2) as i64, 0]);
     let output = layer.output(net, 0).map_err(fail)?;
-    let output = reshape(net, output, &[dims(batch), dims(w.output), dims(frames)])?;
+    let output = reshape(net, output, &[dims(batch), dims(w.output), -1])?;
     permute(net, output, &[0, 2, 1])
 }
 
@@ -237,9 +310,8 @@ fn mask_pad<'a>(
     x: Tensor<'a>,
     valid: Tensor<'a>,
     batch: usize,
-    frames: usize,
 ) -> Result<Tensor<'a>> {
-    let valid = reshape(net, valid, &[dims(batch), dims(frames), 1])?;
+    let valid = reshape(net, valid, &[dims(batch), -1, 1])?;
     let valid = net
         .add_cast(&valid, DataType::kFLOAT)
         .map_err(fail)?
@@ -291,10 +363,9 @@ fn convnext<'a>(
     x: Tensor<'a>,
     w: &TrtTextBlock,
     batch: usize,
-    frames: usize,
 ) -> Result<Tensor<'a>> {
     let residual = x;
-    let depth = conv1d(net, x, &w.dwconv, batch, frames)?;
+    let depth = conv1d(net, x, &w.dwconv, batch)?;
     let x = norm_affine(net, depth, &w.norm_weight, &w.norm_bias)?;
     let x = linear(net, x, &w.pw1)?;
     let x = net
@@ -349,7 +420,8 @@ pub(super) fn input_graph<'a>(
         .map_err(fail)?
         .output(net, 0)
         .map_err(fail)?;
-    let positions: Vec<f32> = (0..frames)
+    let positions = super::trtx_dynamic::Positions::new(net, tokens, frames)?;
+    let values: Vec<f32> = (0..positions.count)
         .flat_map(|position| {
             (0..t).map(move |channel| {
                 let half = t / 2;
@@ -363,7 +435,7 @@ pub(super) fn input_graph<'a>(
             })
         })
         .collect();
-    let pos = constant(net, &[1, dims(frames), dims(t)], &positions)?;
+    let pos = positions.table(net, t, &values)?;
     let text = binary(net, index, pos, Ew::kSUM)?;
     let zero_int = net
         .add_constant_owned(&[1], vec![0, 0, 0, 0], DataType::kINT32, None)
@@ -371,10 +443,10 @@ pub(super) fn input_graph<'a>(
         .output(net, 0)
         .map_err(fail)?;
     let valid = binary(net, text_mask, zero_int, Ew::kGREATER)?;
-    let mut text = mask_pad(net, text, valid, batch, frames)?;
+    let mut text = mask_pad(net, text, valid, batch)?;
     for block in &weights.text_blocks {
-        text = convnext(net, text, block, batch, frames)?;
-        text = mask_pad(net, text, valid, batch, frames)?;
+        text = convnext(net, text, block, batch)?;
+        text = mask_pad(net, text, valid, batch)?;
     }
     let mut concat = net
         .add_concatenation(&[&input, &condition, &text])
@@ -382,9 +454,9 @@ pub(super) fn input_graph<'a>(
     concat.set_axis(net, 2);
     let joined = concat.output(net, 0).map_err(fail)?;
     let projected = linear(net, joined, &weights.projection)?;
-    let position = conv1d(net, projected, &weights.pos_conv1, batch, frames)?;
+    let position = conv1d(net, projected, &weights.pos_conv1, batch)?;
     let position = mish(net, position)?;
-    let position = conv1d(net, position, &weights.pos_conv2, batch, frames)?;
+    let position = conv1d(net, position, &weights.pos_conv2, batch)?;
     let position = mish(net, position)?;
     binary(net, projected, position, Ew::kSUM)
 }
@@ -791,5 +863,28 @@ mod tests {
         bad = good;
         bad.output.address = 0x1008;
         assert!(bad.validate(shape).is_err());
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+    #[test]
+    fn vocos_patches_keep_input_and_tap_order() {
+        let w = TrtConv1d {
+            input: 2,
+            output: 2,
+            groups: 1,
+            kernel: 3,
+            weights: (0..12).map(|i| i as f32).collect(),
+            bias: vec![0.25, 0.5],
+        };
+        let p = patch_projection(&w);
+        assert_eq!(
+            p.weights,
+            [0., 3., 1., 4., 2., 5., 6., 9., 7., 10., 8., 11.]
+        );
+        assert_eq!(p.bias, w.bias);
+        assert_eq!((p.input, p.output), (6, 2));
     }
 }

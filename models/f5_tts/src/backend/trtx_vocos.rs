@@ -14,7 +14,7 @@ use super::{
 use crate::{F5Error, Result, checkpoint::Checkpoint, fft::IStft, vocos_weights::ResidualWeights};
 
 const SPECTRAL_BINS: usize = 513;
-const HEAD_CHANNELS: usize = SPECTRAL_BINS * 2;
+pub(super) const HEAD_CHANNELS: usize = SPECTRAL_BINS * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrtVocosShape {
@@ -146,10 +146,9 @@ fn block_graph<'a>(
     net: &mut NetworkDefinition<'a>,
     x: Tensor<'a>,
     block: &TrtVocosBlock,
-    frames: usize,
 ) -> Result<Tensor<'a>> {
     let residual = x;
-    let depthwise = conv1d(net, x, &block.depthwise, 1, frames)?;
+    let depthwise = conv1d(net, x, &block.depthwise, 1)?;
     let normalized = norm_affine(net, depthwise, &block.norm_weight, &block.norm_bias)?;
     let expanded = linear(net, normalized, &block.expand)?;
     let expanded = net
@@ -197,11 +196,10 @@ pub(super) fn vocos_graph<'a>(
     mel: Tensor<'a>,
     weights: &TrtVocosWeights,
 ) -> Result<Tensor<'a>> {
-    let frames = weights.shape.frames;
-    let embed = conv1d(net, mel, &weights.embed, 1, frames)?;
+    let embed = conv1d(net, mel, &weights.embed, 1)?;
     let mut x = norm_affine(net, embed, &weights.norm_weight, &weights.norm_bias)?;
     for block in &weights.blocks {
-        x = block_graph(net, x, block, frames)?;
+        x = block_graph(net, x, block)?;
     }
     let x = norm_affine(net, x, &weights.final_norm_weight, &weights.final_norm_bias)?;
     linear(net, x, &weights.head)
@@ -211,6 +209,15 @@ pub fn build_serialized_vocos(
     logger: &Logger,
     weights: &TrtVocosWeights,
     workspace_bytes: usize,
+) -> Result<Vec<u8>> {
+    build_serialized_vocos_profiled(logger, weights, workspace_bytes, false)
+}
+
+pub(super) fn build_serialized_vocos_profiled(
+    logger: &Logger,
+    weights: &TrtVocosWeights,
+    workspace_bytes: usize,
+    dynamic: bool,
 ) -> Result<Vec<u8>> {
     let shape = weights.shape;
     shape.validate()?;
@@ -227,13 +234,22 @@ pub fn build_serialized_vocos(
         .add_input(
             "mel",
             DataType::kFLOAT,
-            &[1, dims(shape.frames), dims(shape.mel_channels)],
+            &[
+                1,
+                if dynamic { -1 } else { dims(shape.frames) },
+                dims(shape.mel_channels),
+            ],
         )
         .map_err(fail)?;
     let head = vocos_graph(&mut net, mel, weights)?;
     head.set_name(&mut net, "spectral_head").map_err(fail)?;
     net.mark_output(&head);
     let mut config = builder.create_config().map_err(fail)?;
+    if dynamic {
+        mel.set_dimension_name(&mut net, 1, "frames")
+            .map_err(fail)?;
+        super::trtx_dynamic::Graph::Vocos.configure(&mut builder, &mut config)?;
+    }
     config.set_memory_pool_limit(MemoryPoolType::kWORKSPACE, workspace_bytes);
     let image = builder
         .build_serialized_network(&mut net, &mut config)

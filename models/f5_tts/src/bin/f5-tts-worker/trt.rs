@@ -3,8 +3,8 @@ use f5_tts_native::{
     Result,
     backend::{
         trtx_cuda::CudaRuntimeIo,
+        trtx_dynamic::DynamicTrt,
         trtx_factory::{TrtAttentionPrecision, TrtDirectFactory, TrtModelFiles},
-        trtx_text::{TrtKernelFactory, TrtWarmBank},
     },
     vocab::Vocabulary,
 };
@@ -17,7 +17,7 @@ pub struct Libraries {
     pub ordinal: usize,
 }
 
-pub type TrtRuntime = TextRuntime<TrtWarmBank>;
+pub type TrtRuntime = TextRuntime<DynamicTrt>;
 impl TrtRuntime {
     pub fn load(
         libraries: &Libraries,
@@ -45,7 +45,7 @@ impl TrtRuntime {
         CudaRuntimeIo::load_tensorrt_rtx(&libraries.tensorrt)?;
         CudaRuntimeIo::open(&libraries.cuda)?;
         let vocabulary = Vocabulary::from_path(vocab)?;
-        let mut factory = TrtDirectFactory::new(TrtModelFiles {
+        let factory = TrtDirectFactory::new(TrtModelFiles {
             dit_checkpoint: dit.to_owned(),
             vocos_checkpoint: vocos.to_owned(),
             speed_checkpoint: speed.map(Path::to_owned),
@@ -56,11 +56,6 @@ impl TrtRuntime {
             device_ordinal: libraries.ordinal,
         })?
         .with_attention_precision(TrtAttentionPrecision::FusedFp16);
-        factory.validate_model()?;
-        Self::new(
-            TrtWarmBank::with_factory(Box::new(factory), 2)?,
-            vocabulary,
-            speed.is_some(),
-        )
+        Self::new(DynamicTrt::load(factory)?, vocabulary, speed.is_some())
     }
 }

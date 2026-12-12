@@ -1,7 +1,7 @@
 use crate::{F5Error, Result, mel::MelExtractor, model::MelFrames, resample::resample_to_24khz};
 
 const TARGET_RMS: f32 = 0.1;
-const MAX_REFERENCE_SECONDS: usize = 12;
+pub(crate) const MAX_REFERENCE_SECONDS: usize = 12;
 
 #[derive(Debug, Clone)]
 pub struct ReferenceAudio {

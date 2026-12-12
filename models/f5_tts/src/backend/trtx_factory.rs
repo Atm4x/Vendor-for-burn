@@ -1,11 +1,15 @@
 //! Direct TensorRT-RTX image compiler for arbitrary F5 reference/target frame shapes.
-//! The image cache is persistent. Per-request execution uses a scope-bound engine owner.
+//! The worker builds a dynamic profile at load. Fixed-shape callers retain their own engines.
 
 use std::{path::PathBuf, sync::mpsc, thread};
 
 use crate::{
-    F5Error, Result, cfm::{CfmSampleMode, OdeMethod, SamplingConfig}, checkpoint::Checkpoint, mel::VocosMel,
-    reference::ReferenceAudio, speech_edit::SpeechEditPlan,
+    F5Error, Result,
+    cfm::{CfmSampleMode, OdeMethod, SamplingConfig},
+    checkpoint::Checkpoint,
+    mel::VocosMel,
+    reference::ReferenceAudio,
+    speech_edit::SpeechEditPlan,
 };
 
 use super::{
@@ -16,9 +20,9 @@ use super::{
     trtx_session::{
         SessionShape, SynthesisInputs, TrtEngineImages, TrtLibraryPaths, with_warm_session,
     },
-    trtx_speed::{TrtSpeedShape, TrtSpeedWeights, build_serialized_speed},
+    trtx_speed::{TrtSpeedShape, TrtSpeedWeights, build_serialized_speed_profiled},
     trtx_text::{TrtChunkKernel, TrtKernelFactory},
-    trtx_vocos::{TrtVocosShape, TrtVocosWeights, build_serialized_vocos},
+    trtx_vocos::{TrtVocosShape, TrtVocosWeights, build_serialized_vocos_profiled},
 };
 
 pub struct TrtModelFiles {
@@ -63,7 +67,7 @@ impl TrtModelFiles {
 pub use super::trtx::TrtAttentionPrecision;
 
 pub struct TrtDirectFactory {
-    files: TrtModelFiles,
+    pub(super) files: TrtModelFiles,
     attention_precision: TrtAttentionPrecision,
 }
 
@@ -82,7 +86,11 @@ impl TrtDirectFactory {
         self
     }
 
-    fn shape(&self, reference_frames: usize, target_frames: usize) -> Result<SessionShape> {
+    pub(super) fn shape(
+        &self,
+        reference_frames: usize,
+        target_frames: usize,
+    ) -> Result<SessionShape> {
         if target_frames <= reference_frames || target_frames > 65_536 {
             return Err(F5Error::InvalidShape(
                 "Invalid F5 reference or target frames",
@@ -119,7 +127,7 @@ impl TrtDirectFactory {
         Ok(shape)
     }
 
-    fn compile(&self, shape: SessionShape) -> Result<TrtCompiledImages> {
+    pub(super) fn compile(&self, shape: SessionShape, dynamic: bool) -> Result<TrtCompiledImages> {
         CudaRuntimeIo::select_device(&self.files.cuda_runtime, self.files.device_ordinal)?;
         CudaRuntimeIo::load_tensorrt_rtx(&self.files.tensorrt_rtx)?;
         let logger = trtx::Logger::stderr()
@@ -134,16 +142,7 @@ impl TrtDirectFactory {
         )?;
         let backbone = TrtBackboneWeights::from_checkpoint(&dit, shape.cfm.backbone)?;
         let vocos_weights = TrtVocosWeights::from_checkpoint(&vocos, shape.vocos)?;
-        let cfm = build_serialized_cfm_step_with_attention(
-            &logger,
-            &input,
-            &time,
-            &backbone,
-            self.files.workspace_bytes,
-            self.attention_precision,
-        )?;
-        let vocos = build_serialized_vocos(&logger, &vocos_weights, self.files.workspace_bytes)?;
-        let speed = self
+        let speed_weights = self
             .files
             .speed_checkpoint
             .as_ref()
@@ -152,10 +151,39 @@ impl TrtDirectFactory {
                 let speed_shape = shape.speed.ok_or(F5Error::InvalidConfiguration(
                     "Missing Cross-Lingual speed shape",
                 ))?;
-                let weights = TrtSpeedWeights::from_checkpoint(&checkpoint, speed_shape)?;
-                build_serialized_speed(&logger, &weights, self.files.workspace_bytes)
+                TrtSpeedWeights::from_checkpoint(&checkpoint, speed_shape)
             })
             .transpose()?;
+        let start = std::time::Instant::now();
+        let cfm = build_serialized_cfm_step_with_attention(
+            &logger,
+            &input,
+            &time,
+            &backbone,
+            self.files.workspace_bytes,
+            self.attention_precision,
+            dynamic,
+        )?;
+        let vocos = build_serialized_vocos_profiled(
+            &logger,
+            &vocos_weights,
+            self.files.workspace_bytes,
+            dynamic,
+        )?;
+        let speed = speed_weights
+            .as_ref()
+            .map(|weights| {
+                build_serialized_speed_profiled(
+                    &logger,
+                    weights,
+                    self.files.workspace_bytes,
+                    dynamic,
+                )
+            })
+            .transpose()?;
+        if dynamic {
+            eprintln!("F5 TensorRT plan compilation {:.3?}", start.elapsed());
+        }
         Ok(TrtCompiledImages {
             shape,
             cfm,
@@ -190,7 +218,7 @@ impl TrtKernelFactory for TrtDirectFactory {
         target_frames: usize,
     ) -> Result<Box<dyn TrtChunkKernel>> {
         let shape = self.shape(reference_frames, target_frames)?;
-        let images = self.compile(shape)?;
+        let images = self.compile(shape, false)?;
         Ok(Box::new(TrtCompiledKernel::open(
             images,
             self.files.cuda_runtime.clone(),
@@ -200,11 +228,11 @@ impl TrtKernelFactory for TrtDirectFactory {
     }
 }
 
-struct TrtCompiledImages {
+pub(super) struct TrtCompiledImages {
     shape: SessionShape,
-    cfm: Vec<u8>,
-    vocos: Vec<u8>,
-    speed: Option<Vec<u8>>,
+    pub(super) cfm: Vec<u8>,
+    pub(super) vocos: Vec<u8>,
+    pub(super) speed: Option<Vec<u8>>,
 }
 
 enum Request {

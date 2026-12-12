@@ -9,7 +9,7 @@ use trtx::{
 use super::{
     trtx::{BackboneShape, DeviceBuffer, TrtLinear},
     trtx_input::{TrtConv1d, conv1d, mish, norm_affine_eps},
-    trtx_native::{binary, dims, fail, gelu_tanh, linear, permute, reshape, rope, scalar, tanh},
+    trtx_native::{Rotary, binary, dims, fail, gelu_tanh, linear, permute, reshape, scalar, tanh},
 };
 use crate::{
     F5Error, Result,
@@ -232,7 +232,7 @@ fn mask_float<'a>(
         .map_err(fail)?
         .output(net, 0)
         .map_err(fail)?;
-    reshape(net, active, &[dims(shape.batch), dims(shape.frames), 1])
+    reshape(net, active, &[dims(shape.batch), -1, 1])
 }
 
 fn masked<'a>(
@@ -247,6 +247,7 @@ fn layer_graph<'a>(
     net: &mut NetworkDefinition<'a>,
     x: Tensor<'a>,
     mask: Tensor<'a>,
+    rope: &Rotary<'a>,
     block: &TrtSpeedBlock,
     shape: TrtSpeedShape,
 ) -> Result<Tensor<'a>> {
@@ -260,19 +261,14 @@ fn layer_graph<'a>(
         let x = reshape(
             net,
             x,
-            &[
-                dims(shape.batch),
-                dims(shape.frames),
-                dims(shape.heads),
-                dims(head_dim),
-            ],
+            &[dims(shape.batch), -1, dims(shape.heads), dims(head_dim)],
         )?;
         permute(net, x, &[0, 2, 1, 3])
     };
     let q = format(net, q)?;
-    let q = rope(net, q, shape.attention_shape())?;
+    let q = rope.apply(net, q)?;
     let k = format(net, k)?;
-    let k = rope(net, k, shape.attention_shape())?;
+    let k = rope.apply(net, k)?;
     let v = format(net, v)?;
     let scores = net
         .add_matrix_multiply(&q, MatrixOperation::kNONE, &k, MatrixOperation::kTRANSPOSE)
@@ -281,7 +277,7 @@ fn layer_graph<'a>(
         .map_err(fail)?;
     let scale = scalar(net, 1.0 / (head_dim as f32).sqrt())?;
     let scores = binary(net, scores, scale, Ew::kPROD)?;
-    let key_mask = reshape(net, mask, &[dims(shape.batch), 1, 1, dims(shape.frames)])?;
+    let key_mask = reshape(net, mask, &[dims(shape.batch), 1, 1, -1])?;
     let one = scalar(net, 1.0)?;
     let invalid = binary(net, one, key_mask, Ew::kSUB)?;
     let penalty = scalar(net, -f32::MAX)?;
@@ -298,11 +294,7 @@ fn layer_graph<'a>(
         .output(net, 0)
         .map_err(fail)?;
     let attention = permute(net, attention, &[0, 2, 1, 3])?;
-    let attention = reshape(
-        net,
-        attention,
-        &[dims(shape.batch), dims(shape.frames), dims(dim)],
-    )?;
+    let attention = reshape(net, attention, &[dims(shape.batch), -1, dims(dim)])?;
     let attention = linear(net, attention, &block.attention_out)?;
     let attention = masked(net, attention, mask)?;
     let x = binary(net, x, attention, Ew::kSUM)?;
@@ -323,14 +315,15 @@ pub(super) fn speed_graph<'a>(
     let valid_mask = mask_float(net, valid, shape)?;
     let projected = linear(net, mel, &weights.mel_proj)?;
     let projected = masked(net, projected, valid_mask)?;
-    let position1 = conv1d(net, projected, &weights.pos1, shape.batch, shape.frames)?;
+    let position1 = conv1d(net, projected, &weights.pos1, shape.batch)?;
     let position1 = mish(net, position1)?;
     let position1 = masked(net, position1, valid_mask)?;
-    let position2 = conv1d(net, position1, &weights.pos2, shape.batch, shape.frames)?;
+    let position2 = conv1d(net, position1, &weights.pos2, shape.batch)?;
     let position2 = mish(net, position2)?;
     let mut x = masked(net, position2, valid_mask)?;
+    let rope = Rotary::new(net, mel, shape.attention_shape())?;
     for block in &weights.blocks {
-        x = layer_graph(net, x, valid_mask, block, shape)?;
+        x = layer_graph(net, x, valid_mask, &rope, block, shape)?;
     }
     let pooled = linear(net, x, &weights.pool1)?;
     let pooled = tanh(net, pooled)?;
@@ -373,6 +366,15 @@ pub fn build_serialized_speed(
     weights: &TrtSpeedWeights,
     workspace_bytes: usize,
 ) -> Result<Vec<u8>> {
+    build_serialized_speed_profiled(logger, weights, workspace_bytes, false)
+}
+
+pub(super) fn build_serialized_speed_profiled(
+    logger: &Logger,
+    weights: &TrtSpeedWeights,
+    workspace_bytes: usize,
+    dynamic: bool,
+) -> Result<Vec<u8>> {
     weights.shape.validate()?;
     if weights.blocks.len() != weights.shape.depth || workspace_bytes == 0 {
         return Err(F5Error::InvalidConfiguration(
@@ -388,20 +390,32 @@ pub fn build_serialized_speed(
         .add_input(
             "mel",
             DataType::kFLOAT,
-            &[dims(s.batch), dims(s.frames), 100],
+            &[
+                dims(s.batch),
+                if dynamic { -1 } else { dims(s.frames) },
+                100,
+            ],
         )
         .map_err(fail)?;
     let valid = net
         .add_input(
             "valid_frames",
             DataType::kINT32,
-            &[dims(s.batch), dims(s.frames)],
+            &[dims(s.batch), if dynamic { -1 } else { dims(s.frames) }],
         )
         .map_err(fail)?;
     let logits = speed_graph(&mut net, mel, valid, weights)?;
     logits.set_name(&mut net, "logits").map_err(fail)?;
     net.mark_output(&logits);
     let mut config = builder.create_config().map_err(fail)?;
+    if dynamic {
+        for tensor in [mel, valid] {
+            tensor
+                .set_dimension_name(&mut net, 1, "frames")
+                .map_err(fail)?;
+        }
+        super::trtx_dynamic::Graph::Speed.configure(&mut builder, &mut config)?;
+    }
     config.set_memory_pool_limit(MemoryPoolType::kWORKSPACE, workspace_bytes);
     let image = builder
         .build_serialized_network(&mut net, &mut config)

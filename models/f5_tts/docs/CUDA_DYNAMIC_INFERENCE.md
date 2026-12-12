@@ -4,8 +4,8 @@ The Windows worker selects this implementation for `--backend cuda` with
 `f5_tts_ru` and `f5_tts_cross_lingual`. The IPC schema and install plan stay
 the same. Use the existing CUDA 12.8 runtime directory with NVRTC and its
 builtins. The worker resolves an explicit physical GPU before opening the
-CUDA context. WGPU still uses Burn. TensorRT still uses a shape-specific
-engine bank. Neither is included in these CUDA performance claims.
+CUDA context. WGPU still uses Burn. See [dynamic TensorRT-RTX inference](TRT_DYNAMIC_INFERENCE.md)
+for the separate TRT implementation and measurements.
 
 ## Lifetime and numerics
 
