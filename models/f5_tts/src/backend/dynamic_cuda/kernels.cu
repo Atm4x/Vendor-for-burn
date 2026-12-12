@@ -376,6 +376,15 @@ KERNEL void grn(float *x, const float *g, const float *scale, const float *bias,
         x[j] += scale[i] * (x[j] * (g[i] / den)) + bias[i];
     }
 }
+// Each DiT projection has 6144 channels, except the final 2048-channel norm.
+KERNEL void stage_modulation(float4 *const *rows, int step, int steps) {
+    int width = blockIdx.y + 1 == gridDim.y ? 512 : 1536;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) {
+        float4 *p = rows[blockIdx.y];
+        p[steps * width + i] = p[step * width + i];
+    }
+}
 KERNEL void combine(const float *noise, const float *ref, const float *text, float *dst, int frames) {
     int r = blockIdx.x, t = r % frames;
     for (int c = threadIdx.x; c < 712; c += 256)

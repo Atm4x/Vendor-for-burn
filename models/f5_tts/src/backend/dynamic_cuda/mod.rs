@@ -8,6 +8,7 @@ use crate::{
 use cudarc::{
     driver::{
         CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+        sys,
     },
     nvrtc::{CompileOptions, compile_ptx_with_opts},
 };
@@ -48,7 +49,15 @@ impl CudaPrecision {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CudaOptions {
+    pub precision: CudaPrecision,
+    /// Capture the DiT forward pass once per chunk and replay it for each solver step.
+    pub graph: bool,
+}
+
 struct Gpu {
+    graph: bool,
     tensor_cores: bool,
     stream: Arc<CudaStream>,
     kernels: HashMap<&'static str, CudaFunction>,
@@ -73,8 +82,12 @@ macro_rules! launch {
 }
 
 impl Gpu {
-    fn new(index: usize, precision: CudaPrecision) -> Result<Self> {
+    fn new(index: usize, options: CudaOptions) -> Result<Self> {
         let ctx = CudaContext::new(index).map_err(gpu_error)?;
+        // SAFETY: this private context wrapper owns a single stream. All allocations,
+        // kernels, graph launches and frees are ordered on it. Cross-stream event
+        // tracking would insert waits on events recorded outside the capture.
+        unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream().map_err(gpu_error)?;
         let (major, minor) = ctx.compute_capability().map_err(gpu_error)?;
         let arch = match major * 10 + minor {
@@ -83,7 +96,7 @@ impl Gpu {
             75.. => "compute_75",
             _ => "compute_60",
         };
-        let tensor = precision.use_tensor_cores(major)?;
+        let tensor = options.precision.use_tensor_cores(major)?;
         let source = if tensor {
             concat!(include_str!("kernels.cu"), "\n", include_str!("tensor.cu"))
         } else {
@@ -112,6 +125,7 @@ impl Gpu {
             "depthwise",
             "response",
             "grn",
+            "stage_modulation",
             "combine",
             "euler",
             "vocos_input",
@@ -134,7 +148,20 @@ impl Gpu {
             stream,
             kernels,
             tensor_cores: tensor,
+            graph: options.graph,
         })
+    }
+    fn capture(&self, record: impl FnOnce() -> Result<()>) -> Result<cudarc::driver::CudaGraph> {
+        self.stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(gpu_error)?;
+        let recorded = record();
+        // Always terminate capture even if a kernel could not be submitted.
+        let graph = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        recorded?;
+        graph
+            .map_err(gpu_error)?
+            .ok_or_else(|| gpu_error("empty DiT graph"))
     }
     fn upload(&self, x: &[f32]) -> Result<Buffer> {
         self.stream.clone_htod(x).map(Buffer).map_err(gpu_error)
@@ -143,6 +170,12 @@ impl Gpu {
         self.stream.alloc_zeros(len).map(Buffer).map_err(gpu_error)
     }
     fn read(&self, x: &Buffer, n: usize) -> Result<Vec<f32>> {
+        // Replay queues the entire solve well before the CPU needs the result.
+        // Sleep until the final producer completes instead of spinning in DtoH.
+        self.stream
+            .record_event(Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))
+            .and_then(|ready| ready.synchronize())
+            .map_err(gpu_error)?;
         self.stream.clone_dtoh(&x.0.slice(..n)).map_err(gpu_error)
     }
     fn weight(&self, ck: &Checkpoint, name: &str, shape: &[usize]) -> Result<Buffer> {
@@ -658,10 +691,64 @@ impl Block {
 }
 
 struct Schedule {
+    graph_rows: Option<CudaSlice<u64>>,
     times: Vec<f32>,
     blocks: Vec<Buffer>,
     last: Buffer,
 }
+impl Schedule {
+    fn new(g: &Gpu, times: Vec<f32>, blocks: Vec<Buffer>, last: Buffer) -> Result<Self> {
+        let steps = times.len() - 1;
+        let graph_rows = if g.graph && steps > 1 {
+            // stage_modulation writes one full FP32 row at the end of each projection.
+            assert!(blocks.iter().all(|b| b.0.len() == (steps + 1) * 6144));
+            assert_eq!(last.0.len(), (steps + 1) * 2048);
+            let pointers: Vec<_> = blocks.iter().chain([&last]).map(Buffer::ptr).collect();
+            Some(g.stream.clone_htod(&pointers).map_err(gpu_error)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            times,
+            blocks,
+            last,
+            graph_rows,
+        })
+    }
+
+    fn solve(
+        &self,
+        g: &Gpu,
+        forward: impl Fn(usize) -> Result<()>,
+        update: impl Fn(f32) -> Result<()>,
+    ) -> Result<()> {
+        let steps = self.times.len() - 1;
+        let replay = self
+            .graph_rows
+            .as_ref()
+            .map(|rows| g.capture(|| forward(steps)).map(|graph| (rows, graph)))
+            .transpose()?;
+        for (step, pair) in self.times.windows(2).enumerate() {
+            if let Some((rows, graph)) = &replay {
+                launch!(
+                    g,
+                    "stage_modulation",
+                    (6, rows.len(), 1),
+                    256,
+                    rows.device_ptr(&g.stream).0,
+                    step as i32,
+                    steps as i32
+                );
+                graph.launch().map_err(gpu_error)?;
+            } else {
+                forward(step)?;
+            }
+            update(pair[1] - pair[0])?;
+        }
+        Ok(())
+    }
+}
+
 struct DiT {
     text: Text,
     input: Linear,
@@ -721,8 +808,11 @@ impl DiT {
         let t = g.alloc(steps * 1024)?;
         self.time1.run(g, &g.upload(&freq)?, &h, steps, Act::Silu)?;
         self.time2.run(g, &h, &t, steps, Act::Silu)?;
+        // The extra row is the graph's stable input. Keep all source rows intact
+        // so repeated requests can reuse the same timeline.
+        let capture = g.graph && steps > 1;
         let project = |l: &Linear| -> Result<Buffer> {
-            let y = g.alloc(steps * l.output)?;
+            let y = g.alloc((steps + usize::from(capture)) * l.output)?;
             l.run(g, &t, &y, steps, Act::None)?;
             Ok(y)
         };
@@ -731,11 +821,7 @@ impl DiT {
             .iter()
             .map(|b| project(&b.modulation))
             .collect::<Result<_>>()?;
-        self.schedule = Some(Schedule {
-            times,
-            blocks,
-            last: project(&self.last)?,
-        });
+        self.schedule = Some(Schedule::new(g, times, blocks, project(&self.last)?)?);
         Ok(())
     }
     fn run(
@@ -755,7 +841,7 @@ impl DiT {
         let reference = g.upload(cond)?;
         let text = self.text.run(g, tokens, n, s)?;
         let rope = Rope::new(g, n)?;
-        for (step, pair) in schedule.times.windows(2).enumerate() {
+        let forward = |step: usize| -> Result<()> {
             launch!(
                 g,
                 "combine",
@@ -786,7 +872,9 @@ impl DiT {
                 1i32,
                 1e-6f32
             );
-            self.out.run(g, &s.a, &s.b, rows, Act::None)?;
+            self.out.run(g, &s.a, &s.b, rows, Act::None)
+        };
+        schedule.solve(g, forward, |dt| {
             launch!(
                 g,
                 "euler",
@@ -796,9 +884,10 @@ impl DiT {
                 s.b.ptr(),
                 (n * 100) as i32,
                 sampling.cfg_strength,
-                pair[1] - pair[0]
+                dt
             );
-        }
+            Ok(())
+        })?;
         Ok(x)
     }
 }
@@ -830,10 +919,31 @@ impl DynamicCuda {
         vocab: usize,
         precision: CudaPrecision,
     ) -> Result<Self> {
+        Self::load_with_options(
+            index,
+            dit,
+            vocos,
+            speed,
+            vocab,
+            CudaOptions {
+                precision,
+                graph: false,
+            },
+        )
+    }
+
+    pub fn load_with_options(
+        index: usize,
+        dit: &Path,
+        vocos: &Path,
+        speed: Option<&Path>,
+        vocab: usize,
+        options: CudaOptions,
+    ) -> Result<Self> {
         if vocab == 0 || vocab > usize::MAX / 512 - 1 {
             return Err(F5Error::InvalidConfiguration("Invalid vocabulary size"));
         }
-        let gpu = Gpu::new(index, precision)?;
+        let gpu = Gpu::new(index, options)?;
         let dit = DiT::load(&gpu, &Checkpoint::open(dit)?, vocab)?;
         let vocos = Vocos::load(&gpu, &Checkpoint::open(vocos)?)?;
         let speed = speed

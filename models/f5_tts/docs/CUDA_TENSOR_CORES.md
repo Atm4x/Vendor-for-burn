@@ -15,6 +15,55 @@ Other backends reject this option. Library callers can use
 `DynamicCuda::load_with_precision`. Existing `DynamicCuda::load` keeps FP32.
 The worker uses the same NVRTC runtime, IPC payloads and checkpoints as before.
 
+### Optional CUDA Graph replay
+
+Add `--cuda-graph on` to the CUDA worker command line to capture one DiT
+forward pass per chunk. `--cuda-graph off` is the default. Both FP32 and
+mixed FP16 support the option on Russian and Cross-Lingual. In Rust, pass
+`CudaOptions { precision, graph: true }` to `DynamicCuda::load_with_options`.
+Graph errors are reported to the caller. There is no automatic retry.
+
+The graph uses the actual frame count and request buffers. A GPU kernel
+copies the current timestep's precomputed modulation into fixed addresses
+before each replay. Euler integration runs after replay on the same stream
+with the actual step size. Repeated inputs reuse the original schedule.
+A one-step library call bypasses capture. The worker accepts 2 to 128 steps.
+
+The executable graph is released after each chunk. This bounds memory and
+avoids keeping pointers into previous requests. Capture and instantiation
+are included in inference latency. They do not invoke NVRTC. Both modes
+now use a blocking CUDA event before host readback to keep the CPU from
+spinning while waiting for the GPU.
+
+### Replay measurements on RTX 4060
+
+Two loaded release workers alternated requests serially, reversing the
+order between repetitions. Times include graph construction, the complete
+IPC request and WAV output. Russian mixed FP16 medians over four runs per
+case at 16 steps and seed 42 were as follows.
+
+| Input | Graph off, s | Graph on, s |
+| --- | ---: | ---: |
+| Crazy short | 1.040 | 1.056 |
+| Kind short | 1.009 | 0.995 |
+| Crazy long | 1.401 | 1.399 |
+| Cappie short | 0.851 | 0.851 |
+
+Russian took 17.441 s off and 17.415 s on across those 16 requests.
+Six Cross-Lingual requests took 6.366 s off and 6.389 s on. Neither
+difference demonstrates a consistent latency benefit on this GPU.
+All 29 on/off pairs had matching WAV SHA-256, including 20 Russian mixed,
+6 Cross-Lingual mixed and 3 Russian FP32 pairs. The Russian sequence
+also changed the schedule from 16 to 4, 7, 2 and back to 16 steps.
+
+With the CUDA disk cache disabled, CUPTI recorded one module load in
+each graph-enabled session and 84 graph launches for RU and 68 for
+Cross-Lingual, including four warmup steps each. Across complete RU
+step records from the start of combine through the end of Euler, summed
+kernel durations covered 99.4% of the interval without replay and 99.9%
+with replay. This measures gaps between kernels, not SM occupancy.
+Graph capture and staging costs are included in the IPC timings above.
+
 ## Data flow
 
 The FP32 CUPTI trace attributed 62.1% of kernel time to linear layers and

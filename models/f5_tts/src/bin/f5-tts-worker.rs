@@ -1,6 +1,6 @@
 use burn::tensor::Device;
 use f5_tts_native::{
-    backend::dynamic_cuda::CudaPrecision,
+    backend::dynamic_cuda::{CudaOptions, CudaPrecision},
     cfm::SamplingConfig,
     hyphenation::EnglishHyphenator,
     pipeline::{CrossLingualF5Runtime, CrossLingualGenerateOptions, StandardF5Runtime},
@@ -29,7 +29,7 @@ const RATE: usize = 24_000;
 #[path = "f5-tts-worker/text.rs"]
 mod text;
 enum Backend {
-    Cuda(usize, CudaPrecision),
+    Cuda(usize, CudaOptions),
     CubeCl(Device),
     #[cfg(feature = "tensorrt-api")]
     Trt(trt::Libraries),
@@ -122,10 +122,10 @@ impl Worker {
                     return Err("model is already loaded".into());
                 }
                 let runtime = match &self.execution {
-                    Backend::Cuda(index, precision) => Runtime::Cuda(Box::new(
+                    Backend::Cuda(index, options) => Runtime::Cuda(Box::new(
                         text::CudaRuntime::load(
                             *index,
-                            *precision,
+                            *options,
                             &self.dit,
                             &self.vocos,
                             &self.vocab,
@@ -316,6 +316,7 @@ fn run() -> Result<(), String> {
         })
         .transpose()?;
     let cuda_precision = options.remove("--cuda-precision");
+    let cuda_graph = options.remove("--cuda-graph");
     let mut take = |name: &str| {
         options
             .remove(name)
@@ -324,6 +325,9 @@ fn run() -> Result<(), String> {
     let backend = take("--backend")?;
     if backend != "cuda" && cuda_precision.is_some() {
         return Err("--cuda-precision requires --backend cuda".into());
+    }
+    if backend != "cuda" && cuda_graph.is_some() {
+        return Err("--cuda-graph requires --backend cuda".into());
     }
     let model_id = take("--model-id")?;
     let speed = match model_id.as_str() {
@@ -339,11 +343,18 @@ fn run() -> Result<(), String> {
                 .transpose()
                 .map_err(|e| e.to_string())?
                 .map_or(0, |gpu| gpu.device),
-            match cuda_precision.as_deref() {
-                None | Some("auto") => CudaPrecision::Auto,
-                Some("fp32") => CudaPrecision::Fp32,
-                Some("mixed-fp16") => CudaPrecision::MixedFp16,
-                Some(other) => return Err(format!("unsupported CUDA precision: {other}")),
+            CudaOptions {
+                precision: match cuda_precision.as_deref() {
+                    None | Some("auto") => CudaPrecision::Auto,
+                    Some("fp32") => CudaPrecision::Fp32,
+                    Some("mixed-fp16") => CudaPrecision::MixedFp16,
+                    Some(other) => return Err(format!("unsupported CUDA precision: {other}")),
+                },
+                graph: match cuda_graph.as_deref() {
+                    None | Some("off") => false,
+                    Some("on") => true,
+                    Some(other) => return Err(format!("unsupported CUDA graph mode: {other}")),
+                },
             },
         ),
         "wgpu" => Backend::CubeCl(if let Some(id) = gpu_id {

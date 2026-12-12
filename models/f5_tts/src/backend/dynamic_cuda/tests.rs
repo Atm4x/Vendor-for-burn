@@ -1,5 +1,15 @@
 use super::*;
 
+fn test_gpu(precision: CudaPrecision) -> Result<Gpu> {
+    Gpu::new(
+        0,
+        CudaOptions {
+            precision,
+            graph: false,
+        },
+    )
+}
+
 #[test]
 fn noise_length_includes_centered_mel_and_all_tokens() {
     assert_eq!(aligned_frames(256 * 32, 4, 33).unwrap(), 34);
@@ -17,7 +27,7 @@ fn values(n: usize) -> Vec<f32> {
 #[test]
 #[ignore = "requires NVIDIA GPU and NVRTC"]
 fn dynamic_attention_preserves_exact_lengths_and_cfg_boundaries() -> Result<()> {
-    let g = Gpu::new(0, CudaPrecision::Fp32)?;
+    let g = test_gpu(CudaPrecision::Fp32)?;
     for n in [1usize, 31, 63, 64, 65, 129] {
         let qkv = values(2 * n * 3 * 128);
         let packed = g.upload(&qkv)?;
@@ -64,7 +74,7 @@ fn dynamic_attention_preserves_exact_lengths_and_cfg_boundaries() -> Result<()> 
 #[test]
 #[ignore = "requires NVIDIA GPU and NVRTC"]
 fn linear_handles_partial_rows_and_checkpoint_layout() -> Result<()> {
-    let g = Gpu::new(0, CudaPrecision::Fp32)?;
+    let g = test_gpu(CudaPrecision::Fp32)?;
     for (m, n, k) in [
         (129, 256, 256),
         (65, 100, 1024),
@@ -98,7 +108,7 @@ fn linear_handles_partial_rows_and_checkpoint_layout() -> Result<()> {
 #[test]
 #[ignore = "requires NVIDIA GPU and NVRTC"]
 fn grouped_position_respects_padding_and_batches() -> Result<()> {
-    let g = Gpu::new(0, CudaPrecision::Fp32)?;
+    let g = test_gpu(CudaPrecision::Fp32)?;
     for (dim, batch) in [(512, 1), (1024, 2)] {
         let n = 131;
         let width = dim / 16;
@@ -147,7 +157,7 @@ fn precision_requires_ampere_for_explicit_mixed_mode() {
 #[test]
 #[ignore = "requires SM80 or newer and NVRTC"]
 fn tensor_block_matches_fp32_for_partial_tiles_and_distinct_cfg_inputs() -> Result<()> {
-    let g = Gpu::new(0, CudaPrecision::MixedFp16)?;
+    let g = test_gpu(CudaPrecision::MixedFp16)?;
     let mut seed = 42u32;
     let mut random = |n: usize, scale: f32| {
         let v: Vec<_> = (0..n)
@@ -214,6 +224,73 @@ fn tensor_block_matches_fp32_for_partial_tiles_and_distinct_cfg_inputs() -> Resu
             "frames={} RMS={rms} peak={peak}",
             rope.frames
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires NVIDIA GPU and NVRTC"]
+fn graph_replays_every_schedule_row_and_recovers_from_capture_errors() -> Result<()> {
+    let g = Gpu::new(
+        0,
+        CudaOptions {
+            precision: CudaPrecision::Fp32,
+            graph: true,
+        },
+    )?;
+    let error = g.capture(|| Err(gpu_error("test capture failure")));
+    assert!(error.is_err());
+
+    for steps in [1, 4, 7, 16] {
+        let times = SamplingConfig {
+            steps,
+            ..Default::default()
+        }
+        .timeline()?;
+        let rows = steps + usize::from(steps > 1);
+        let source = values(rows * 6144);
+        let tail = values(rows * 2048);
+        let schedule = Schedule::new(&g, times, vec![g.upload(&source)?], g.upload(&tail)?)?;
+        let output = g.alloc(8192)?;
+        let ones = g.upload(&vec![1.; 6144])?;
+        let mut expected = vec![0f32; 8192];
+        for _ in 0..2 {
+            let calls = std::cell::Cell::new(0);
+            schedule.solve(
+                &g,
+                |row| {
+                    calls.set(calls.get() + 1);
+                    for (offset, width, params) in
+                        [(0, 6144, &schedule.blocks[0]), (6144, 2048, &schedule.last)]
+                    {
+                        launch!(
+                            &g,
+                            "residual",
+                            (1, 1, 1),
+                            256,
+                            output.at(offset),
+                            ones.ptr(),
+                            params.at(row * width),
+                            width as i32,
+                            1i32
+                        );
+                    }
+                    Ok(())
+                },
+                |_| Ok(()),
+            )?;
+            assert_eq!(calls.get(), 1);
+            for step in 0..steps {
+                for (value, delta) in expected.iter_mut().zip(
+                    source[step * 6144..][..6144]
+                        .iter()
+                        .chain(&tail[step * 2048..][..2048]),
+                ) {
+                    *value += delta;
+                }
+            }
+            assert_eq!(g.read(&output, 8192)?, expected);
+        }
     }
     Ok(())
 }
